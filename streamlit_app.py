@@ -1,7 +1,6 @@
 import os
 import re
 import io
-import json
 import sqlite3
 import hashlib
 from datetime import datetime
@@ -9,7 +8,7 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-# Motores opcionales de lectura multiformato
+# Motores opcionales de lectura multiformato (PDF, Word, OCR Imágenes)
 try:
     from pypdf import PdfReader
 except Exception:
@@ -87,8 +86,48 @@ FORMAS_PAGO_606 = {
     "07": "07 - Mixto",
 }
 
+TIPOS_RETENCION_ISR_606 = {
+    "01": "01 - Alquileres (10%)",
+    "02": "02 - Honorarios por Servicios (10%)",
+    "03": "03 - Otras Rentas (2%)",
+    "04": "04 - Otras Rentas (2% Presuntas)",
+    "05": "05 - Intereses Pagados a Personas Jurídicas (10%)",
+    "06": "06 - Intereses Pagados a Personas Físicas (10%)",
+    "07": "07 - Retención por Proveedores del Estado (5%)",
+    "08": "08 - Juegos Telefónicos (5%)",
+}
+
+# Las 23 columnas exactas requeridas por la Oficina Virtual DGII para el TXT 606
+COLS_OFICIALES_TXT = [
+    "RNC_Cedula",
+    "Tipo_Id",
+    "Tipo_Bienes_Servicios",
+    "NCF",
+    "NCF_Modificado",
+    "Fecha_Comprobante",
+    "Fecha_Pago",
+    "Monto_Facturado_Servicios",
+    "Monto_Facturado_Bienes",
+    "Total_Monto_Facturado",
+    "ITBIS_Facturado",
+    "ITBIS_Retenido",
+    "ITBIS_Sujeto_Proporcionalidad",
+    "ITBIS_Llevado_al_Costo",
+    "ITBIS_por_Adelantar",
+    "ITBIS_Percibido_Compras",
+    "Tipo_Retencion_ISR",
+    "Monto_Retencion_Renta",
+    "ISR_Percibido_Compras",
+    "Impuesto_Selectivo_Consumo",
+    "Otros_Impuestos_Tasas",
+    "Monto_Propina_Legal",
+    "Forma_Pago",
+]
+
+# Columnas en mesa de trabajo (incluye Nombre_Suplidor y Archivo_Origen para auditoría visual)
 COLUMNAS_MATRIZ_606 = [
     "RNC_Cedula",
+    "Nombre_Suplidor",
     "Tipo_Id",
     "Tipo_Bienes_Servicios",
     "NCF",
@@ -136,7 +175,7 @@ init_master_credentials()
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
-# --- BASE DE DATOS MULTIEMPRESA E HISTÓRICO ---
+# --- BASE DE DATOS MULTIEMPRESA, HISTÓRICO Y SUPLIDORES ---
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -177,12 +216,26 @@ def init_db():
             referencia TEXT DEFAULT ''
         )
     """)
-    # Empresa base inicial para arranque inmediato
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS suplidores_frecuentes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_rnc TEXT NOT NULL,
+            suplidor_rnc TEXT NOT NULL,
+            razon_social TEXT NOT NULL,
+            tipo_bienes_servicios TEXT NOT NULL DEFAULT '02',
+            forma_pago TEXT NOT NULL DEFAULT '02',
+            pct_retencion_itbis REAL NOT NULL DEFAULT 0.0,
+            tipo_retencion_isr TEXT NOT NULL DEFAULT '',
+            pct_retencion_isr REAL NOT NULL DEFAULT 0.0,
+            actualizado_en TEXT NOT NULL,
+            UNIQUE(empresa_rnc, suplidor_rnc)
+        )
+    """)
     cur.execute("SELECT COUNT(*) FROM empresas")
     if cur.fetchone()[0] == 0:
         cur.execute(
             "INSERT INTO empresas (rnc, razon_social, actividad, creado_en) VALUES (?, ?, ?, ?)",
-            ("133378711", "BALDERA SANTOS Y ASOCIADOS, SRL", "Contabilidad, Auditoría y Consultoría Fiscal", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            ("133378711", "BALDERA SANTOS Y ASOCIADOS, SRL", "Contabilidad, Auditoría Forense y Consultoría Fiscal", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         )
     conn.commit()
     conn.close()
@@ -202,6 +255,69 @@ def add_empresa(rnc: str, razon_social: str, actividad: str):
         "INSERT OR REPLACE INTO empresas (rnc, razon_social, actividad, creado_en) VALUES (?, ?, ?, ?)",
         (re.sub(r"\D", "", rnc), razon_social.strip().upper(), actividad.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     )
+    conn.commit()
+    conn.close()
+
+def get_suplidores_empresa(empresa_rnc: str) -> pd.DataFrame:
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query(
+        """
+        SELECT id, suplidor_rnc, razon_social, tipo_bienes_servicios, forma_pago,
+               pct_retencion_itbis, tipo_retencion_isr, pct_retencion_isr, actualizado_en
+        FROM suplidores_frecuentes
+        WHERE empresa_rnc = ?
+        ORDER BY razon_social
+        """,
+        conn,
+        params=(empresa_rnc,)
+    )
+    conn.close()
+    return df
+
+def upsert_suplidor_frecuente(
+    empresa_rnc: str,
+    suplidor_rnc: str,
+    razon_social: str,
+    tipo_bs: str,
+    forma_pago: str,
+    pct_itbis: float,
+    tipo_isr: str,
+    pct_isr: float
+):
+    rnc_clean = re.sub(r"\D", "", suplidor_rnc)
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO suplidores_frecuentes (
+            empresa_rnc, suplidor_rnc, razon_social, tipo_bienes_servicios,
+            forma_pago, pct_retencion_itbis, tipo_retencion_isr, pct_retencion_isr, actualizado_en
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(empresa_rnc, suplidor_rnc) DO UPDATE SET
+            razon_social = excluded.razon_social,
+            tipo_bienes_servicios = excluded.tipo_bienes_servicios,
+            forma_pago = excluded.forma_pago,
+            pct_retencion_itbis = excluded.pct_retencion_itbis,
+            tipo_retencion_isr = excluded.tipo_retencion_isr,
+            pct_retencion_isr = excluded.pct_retencion_isr,
+            actualizado_en = excluded.actualizado_en
+    """, (
+        empresa_rnc,
+        rnc_clean,
+        razon_social.strip().upper(),
+        tipo_bs.strip()[:2],
+        forma_pago.strip()[:2],
+        float(pct_itbis),
+        tipo_isr.strip()[:2] if tipo_isr else "",
+        float(pct_isr),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    conn.commit()
+    conn.close()
+
+def delete_suplidor_frecuente(suplidor_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM suplidores_frecuentes WHERE id = ?", (suplidor_id,))
     conn.commit()
     conn.close()
 
@@ -269,10 +385,11 @@ def get_historico_empresa(empresa_rnc: str):
     conn.close()
     return df
 
-# --- EXTRACCIÓN MULTIFORMATO (PDF, JPG, PNG, EXCEL, WORD, CSV, TXT DGII) ---
+# --- UTILIDADES DE PARSEO Y OCR ESPECIALIZADO REPÚBLICA DOMINICANA ---
 def empty_row(origen="Manual"):
     return {
         "RNC_Cedula": "",
+        "Nombre_Suplidor": "",
         "Tipo_Id": "1",
         "Tipo_Bienes_Servicios": "02",
         "NCF": "",
@@ -298,85 +415,229 @@ def empty_row(origen="Manual"):
         "Archivo_Origen": origen,
     }
 
+def parse_amount_rd(raw_str: str) -> float:
+    if not raw_str:
+        return 0.0
+    clean = re.sub(r"[^\d.,]", "", str(raw_str).strip())
+    if not clean:
+        return 0.0
+    if "," in clean and "." in clean:
+        if clean.rfind(",") > clean.rfind("."):
+            clean = clean.replace(".", "").replace(",", ".")
+        else:
+            clean = clean.replace(",", "")
+    elif "," in clean:
+        parts = clean.split(",")
+        if len(parts[-1]) == 2:
+            clean = clean.replace(",", ".")
+        else:
+            clean = clean.replace(",", "")
+    try:
+        return round(float(clean), 2)
+    except ValueError:
+        return 0.0
+
+def normalize_ncf_ocr(raw_ncf: str) -> str:
+    s = re.sub(r"[\s\-]", "", raw_ncf.upper())
+    if len(s) >= 11:
+        prefix = s[:3].replace("O", "0").replace("I", "1").replace("L", "1")
+        body = s[3:].replace("O", "0").replace("I", "1").replace("L", "1").replace("S", "5").replace("B", "8")
+        return prefix + body
+    return s
+
 def parse_text_to_606_rows(text: str, filename: str) -> list:
     rows = []
-    # 1. Detectar si es un TXT oficial DGII delimitado por |
+
+    # 1. Detectar si es un archivo TXT oficial DGII delimitado por |
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     pipe_lines = [ln for ln in lines if ln.count("|") >= 10]
     if pipe_lines:
         for ln in pipe_lines:
             if ln.startswith("606|"):
-                continue  # Cabecera DGII
+                continue
             parts = ln.split("|")
             r = empty_row(filename)
-            keys = COLUMNAS_MATRIZ_606[:-1]
-            for idx, k in enumerate(keys):
+            for idx, k in enumerate(COLS_OFICIALES_TXT):
                 if idx < len(parts):
                     val = parts[idx].strip()
-                    if k.startswith("Monto_") or k.startswith("Total_") or k.startswith("ITBIS_") or k.startswith("ISR_") or k.startswith("Impuesto_") or k.startswith("Otros_"):
-                        try:
-                            r[k] = float(val) if val else 0.0
-                        except ValueError:
-                            r[k] = 0.0
+                    if any(k.startswith(p) for p in ("Monto_", "Total_", "ITBIS_", "ISR_", "Impuesto_", "Otros_")):
+                        r[k] = parse_amount_rd(val)
                     else:
                         r[k] = val
             if r["Total_Monto_Facturado"] == 0.0:
                 r["Total_Monto_Facturado"] = round(r["Monto_Facturado_Servicios"] + r["Monto_Facturado_Bienes"], 2)
             if r["ITBIS_por_Adelantar"] == 0.0 and r["ITBIS_Facturado"] > 0:
-                r["ITBIS_por_Adelantar"] = r["ITBIS_Facturado"]
+                r["ITBIS_por_Adelantar"] = max(0.0, round(r["ITBIS_Facturado"] - r["ITBIS_Retenido"], 2))
             rows.append(r)
         if rows:
             return rows
 
-    # 2. Extracción inteligente desde texto no estructurado (PDF, Word, OCR JPG/PNG)
-    rnc_matches = re.findall(r"\b(\d{9}|\d{11})\b", text)
-    ncf_matches = re.findall(r"\b([BE]\d{10}|[BE]\d{12})\b", text.upper())
-    date_matches = re.findall(r"\b(20\d{2}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]20\d{2}|20\d{6})\b", text)
-    money_matches = re.findall(r"(?:RD\$|\$)?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{2})|\d+\.\d{2})", text)
-
-    amounts = []
-    for m in money_matches:
-        try:
-            amounts.append(float(m.replace(",", "")))
-        except ValueError:
-            pass
-
+    # 2. Extracción OCR especializada para facturas dominicanas (e-CF, NCF, ITBIS 18%, Propina 10%, ISC)
     r = empty_row(filename)
-    if rnc_matches:
-        r["RNC_Cedula"] = rnc_matches[0]
-        r["Tipo_Id"] = "1" if len(rnc_matches[0]) == 9 else "2"
-    if ncf_matches:
-        r["NCF"] = ncf_matches[0]
-    if date_matches:
-        raw_d = re.sub(r"\D", "", date_matches[0])
+    text_upper = text.upper()
+
+    # A) RNC o Cédula del proveedor
+    rnc_labeled = re.search(
+        r"(?:R\.?\s*N\.?\s*C\.?|C[EÉ]DULA)\s*[:#\-]?\s*(\d[\d\-]{7,12}\d)",
+        text_upper
+    )
+    if rnc_labeled:
+        rnc_digits = re.sub(r"\D", "", rnc_labeled.group(1))
+        if len(rnc_digits) in (9, 11):
+            r["RNC_Cedula"] = rnc_digits
+            r["Tipo_Id"] = "1" if len(rnc_digits) == 9 else "2"
+    else:
+        rnc_any = re.findall(r"\b(\d{9}|\d{11})\b", text_upper)
+        if rnc_any:
+            r["RNC_Cedula"] = rnc_any[0]
+            r["Tipo_Id"] = "1" if len(rnc_any[0]) == 9 else "2"
+
+    # B) NCF Electrónico (e-CF: E31..E45) y NCF Tradicional (B01..B15)
+    ncf_pattern = re.compile(
+        r"(?:E[\-\s]?(?:3[1-4]|4[1345])[\-\s]?[\dOILSB]{10}|B[\-\s]?(?:0[1-4]|1[1345])[\-\s]?[\dOILSB]{8})"
+    )
+    ncf_found = ncf_pattern.findall(text_upper)
+    if ncf_found:
+        r["NCF"] = normalize_ncf_ocr(ncf_found[0])
+        if r["NCF"][:3] in ("E33", "E34", "B03", "B04") and len(ncf_found) > 1:
+            r["NCF_Modificado"] = normalize_ncf_ocr(ncf_found[1])
+
+    # C) Fecha de Comprobante
+    date_match = re.search(
+        r"(?:FECHA(?:\s+EMISI[OÓ]N|\s+COMPROBANTE)?\s*[:\-]?\s*)?(20\d{2}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]20\d{2}|20\d{6})",
+        text_upper
+    )
+    if date_match:
+        raw_d = re.sub(r"\D", "", date_match.group(1))
         if len(raw_d) == 8:
-            if raw_d.startswith("20"):
-                r["Fecha_Comprobante"] = raw_d
-            else:
-                r["Fecha_Comprobante"] = raw_d[4:8] + raw_d[2:4] + raw_d[0:2]
+            r["Fecha_Comprobante"] = raw_d if raw_d.startswith("20") else (raw_d[4:8] + raw_d[2:4] + raw_d[0:2])
             r["Fecha_Pago"] = r["Fecha_Comprobante"]
 
-    if amounts:
-        amounts_sorted = sorted(set(amounts), reverse=True)
-        total_val = amounts_sorted[0]
-        itbis_val = 0.0
-        for candidate in amounts_sorted[1:]:
-            if abs(candidate - round(total_val * 0.18, 2)) <= max(2.0, total_val * 0.03):
-                itbis_val = candidate
-                break
-            if abs((total_val - candidate) * 0.18 - candidate) <= max(2.0, total_val * 0.03):
-                itbis_val = candidate
-                total_val = round(total_val - candidate, 2)
-                break
-        r["Monto_Facturado_Servicios"] = total_val
-        r["Total_Monto_Facturado"] = total_val
-        r["ITBIS_Facturado"] = itbis_val
-        r["ITBIS_por_Adelantar"] = itbis_val
+    # D) Impuestos y cargos específicos RD
+    itbis_match = re.search(
+        r"(?:TOTAL\s+)?I\.?\s*T\.?\s*B\.?\s*I\.?\s*S\.?(?:\s*\(?18\s*%?\)?)?\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
+        text_upper
+    )
+    itbis_val = parse_amount_rd(itbis_match.group(1)) if itbis_match else 0.0
+
+    propina_match = re.search(
+        r"(?:PROPINA(?:\s+LEGAL)?(?:\s*\(?10\s*%?\)?)?|10%\s*PROPINA|LEY\s*54[\-\s]?32)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
+        text_upper
+    )
+    propina_val = parse_amount_rd(propina_match.group(1)) if propina_match else 0.0
+
+    isc_match = re.search(
+        r"(?:I\.?\s*S\.?\s*C\.?|IMP(?:UESTO)?\.?\s*SELECTIVO(?:\s+AL\s+CONSUMO)?)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
+        text_upper
+    )
+    isc_val = parse_amount_rd(isc_match.group(1)) if isc_match else 0.0
+
+    otros_imp_match = re.search(
+        r"(?:OTROS\s+IMP(?:UESTOS)?|C\.?\s*D\.?\s*T\.?\s*(?:2%)?|CONTRIBUCI[OÓ]N\s+ESPECIAL)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
+        text_upper
+    )
+    otros_imp_val = parse_amount_rd(otros_imp_match.group(1)) if otros_imp_match else 0.0
+
+    subtotal_match = re.search(
+        r"(?:SUB[\-\s]?TOTAL|MONTO\s+GRAVADO|BASE\s+IMPONIBLE|IMPORTE\s+NETO)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
+        text_upper
+    )
+    total_match = re.search(
+        r"(?:TOTAL\s+(?:GENERAL|A\s+PAGAR|FACTURADO|NETO|RD\$)|MONTO\s+TOTAL)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
+        text_upper
+    )
+
+    subtotal_val = parse_amount_rd(subtotal_match.group(1)) if subtotal_match else 0.0
+    total_general_val = parse_amount_rd(total_match.group(1)) if total_match else 0.0
+
+    if subtotal_val > 0:
+        base_facturada = subtotal_val
+    elif total_general_val > 0:
+        base_facturada = round(max(0.0, total_general_val - itbis_val - propina_val - isc_val - otros_imp_val), 2)
+    else:
+        raw_money = re.findall(r"(?:RD\$|\$)?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{2})|\d+\.\d{2})", text_upper)
+        nums = sorted({parse_amount_rd(x) for x in raw_money if parse_amount_rd(x) > 0}, reverse=True)
+        if nums:
+            mayor = nums[0]
+            if itbis_val == 0.0:
+                for cand in nums[1:]:
+                    if abs(cand - round((mayor - cand) * 0.18, 2)) <= max(2.0, mayor * 0.03):
+                        itbis_val = cand
+                        break
+            base_facturada = round(max(0.0, mayor - itbis_val - propina_val - isc_val - otros_imp_val), 2)
+        else:
+            base_facturada = 0.0
+
+    if itbis_val == 0.0 and base_facturada > 0 and re.search(r"ITBIS|18\s*%", text_upper):
+        if total_general_val > base_facturada and abs((total_general_val - base_facturada) - round(base_facturada * 0.18, 2)) <= 2.0:
+            itbis_val = round(total_general_val - base_facturada, 2)
+
+    if propina_val > 0 or re.search(r"RESTAURANTE|COMEDOR|HOTEL|ALMUERZO|CENA", text_upper):
+        r["Tipo_Bienes_Servicios"] = "02"
+        r["Monto_Facturado_Servicios"] = base_facturada
+    elif isc_val > 0 or re.search(r"CLARO|ALTICE|VIVA|TELECOM|SEGURO|ARS|AFP", text_upper):
+        r["Tipo_Bienes_Servicios"] = "11" if re.search(r"SEGURO|P[OÓ]LIZA", text_upper) else "02"
+        r["Monto_Facturado_Servicios"] = base_facturada
+    elif re.search(r"FERRETER[IÍ]A|SUPERMERCADO|MATERIALES|SUMINISTROS|COMPRA", text_upper):
+        r["Monto_Facturado_Bienes"] = base_facturada
+        r["Monto_Facturado_Servicios"] = 0.0
+    else:
+        r["Monto_Facturado_Servicios"] = base_facturada
+        r["Monto_Facturado_Bienes"] = 0.0
+
+    r["Total_Monto_Facturado"] = base_facturada
+    r["ITBIS_Facturado"] = itbis_val
+    r["ITBIS_por_Adelantar"] = itbis_val
+    r["Monto_Propina_Legal"] = propina_val
+    r["Impuesto_Selectivo_Consumo"] = isc_val
+    r["Otros_Impuestos_Tasas"] = otros_imp_val
 
     rows.append(r)
     return rows
 
-def process_uploaded_files(uploaded_files) -> pd.DataFrame:
+def autocompletar_con_suplidores(df: pd.DataFrame, empresa_rnc: str) -> pd.DataFrame:
+    if df.empty:
+        return df
+    df_sup = get_suplidores_empresa(empresa_rnc)
+    if df_sup.empty:
+        return df
+
+    mapa_sup = {
+        re.sub(r"\D", "", str(row["suplidor_rnc"])): row
+        for _, row in df_sup.iterrows()
+    }
+
+    df_out = df.copy()
+    if "Nombre_Suplidor" not in df_out.columns:
+        df_out.insert(1, "Nombre_Suplidor", "")
+
+    for idx, row in df_out.iterrows():
+        rnc_fila = re.sub(r"\D", "", str(row.get("RNC_Cedula", "")))
+        if rnc_fila in mapa_sup:
+            sup = mapa_sup[rnc_fila]
+            df_out.at[idx, "Nombre_Suplidor"] = sup["razon_social"]
+            df_out.at[idx, "Tipo_Id"] = "1" if len(rnc_fila) == 9 else "2"
+            df_out.at[idx, "Tipo_Bienes_Servicios"] = str(sup["tipo_bienes_servicios"]).zfill(2)
+            df_out.at[idx, "Forma_Pago"] = str(sup["forma_pago"]).zfill(2)
+
+            total = pd.to_numeric(row.get("Total_Monto_Facturado", 0), errors="coerce") or 0.0
+            itbis = pd.to_numeric(row.get("ITBIS_Facturado", 0), errors="coerce") or 0.0
+
+            pct_itbis = float(sup["pct_retencion_itbis"] or 0.0)
+            if itbis > 0 and pct_itbis > 0:
+                ret_itbis = round(itbis * (pct_itbis / 100.0), 2)
+                df_out.at[idx, "ITBIS_Retenido"] = ret_itbis
+                df_out.at[idx, "ITBIS_por_Adelantar"] = round(max(0.0, itbis - ret_itbis), 2)
+
+            pct_isr = float(sup["pct_retencion_isr"] or 0.0)
+            tipo_isr = str(sup["tipo_retencion_isr"] or "").strip()
+            if total > 0 and pct_isr > 0:
+                df_out.at[idx, "Tipo_Retencion_ISR"] = tipo_isr.zfill(2) if tipo_isr else ("02" if pct_isr == 10.0 else "03")
+                df_out.at[idx, "Monto_Retencion_Renta"] = round(total * (pct_isr / 100.0), 2)
+
+    return df_out
+
+def process_uploaded_files(uploaded_files, empresa_rnc: str) -> pd.DataFrame:
     all_rows = []
     for f in uploaded_files:
         fname = f.name
@@ -395,6 +656,8 @@ def process_uploaded_files(uploaded_files) -> pd.DataFrame:
                     if "rnc" in c_norm or "cedula" in c_norm:
                         r["RNC_Cedula"] = re.sub(r"\D", "", str(val))
                         r["Tipo_Id"] = "1" if len(r["RNC_Cedula"]) == 9 else "2"
+                    elif "nombre" in c_norm or "suplidor" in c_norm or "razon" in c_norm:
+                        r["Nombre_Suplidor"] = str(val).strip().upper()
                     elif "ncf" in c_norm and "mod" not in c_norm:
                         r["NCF"] = str(val).strip().upper()
                     elif "mod" in c_norm:
@@ -404,16 +667,20 @@ def process_uploaded_files(uploaded_files) -> pd.DataFrame:
                     elif "pago" in c_norm and "fecha" in c_norm:
                         r["Fecha_Pago"] = re.sub(r"\D", "", str(val))[:8]
                     elif "servicio" in c_norm:
-                        r["Monto_Facturado_Servicios"] = float(val)
+                        r["Monto_Facturado_Servicios"] = parse_amount_rd(val)
                     elif "bien" in c_norm and "tipo" not in c_norm:
-                        r["Monto_Facturado_Bienes"] = float(val)
+                        r["Monto_Facturado_Bienes"] = parse_amount_rd(val)
                     elif "total" in c_norm or "monto" in c_norm:
-                        r["Total_Monto_Facturado"] = float(val)
+                        r["Total_Monto_Facturado"] = parse_amount_rd(val)
                     elif "itbis" in c_norm and "ret" not in c_norm:
-                        r["ITBIS_Facturado"] = float(val)
-                        r["ITBIS_por_Adelantar"] = float(val)
+                        r["ITBIS_Facturado"] = parse_amount_rd(val)
+                        r["ITBIS_por_Adelantar"] = parse_amount_rd(val)
                     elif "reten" in c_norm and "itbis" in c_norm:
-                        r["ITBIS_Retenido"] = float(val)
+                        r["ITBIS_Retenido"] = parse_amount_rd(val)
+                    elif "propina" in c_norm:
+                        r["Monto_Propina_Legal"] = parse_amount_rd(val)
+                    elif "isc" in c_norm or "selectivo" in c_norm:
+                        r["Impuesto_Selectivo_Consumo"] = parse_amount_rd(val)
                     elif "tipo" in c_norm and ("bien" in c_norm or "gasto" in c_norm):
                         r["Tipo_Bienes_Servicios"] = str(val).strip().zfill(2)[:2]
                 if r["Total_Monto_Facturado"] == 0.0:
@@ -422,13 +689,9 @@ def process_uploaded_files(uploaded_files) -> pd.DataFrame:
                     r["Monto_Facturado_Servicios"] = r["Total_Monto_Facturado"]
                 all_rows.append(r)
 
-        elif ext in [".csv"]:
-            text_csv = raw_bytes.decode("utf-8", errors="ignore")
-            all_rows.extend(parse_text_to_606_rows(text_csv, fname))
-
-        elif ext in [".txt"]:
-            text_txt = raw_bytes.decode("utf-8", errors="ignore")
-            all_rows.extend(parse_text_to_606_rows(text_txt, fname))
+        elif ext in [".csv", ".txt"]:
+            text_plain = raw_bytes.decode("utf-8", errors="ignore")
+            all_rows.extend(parse_text_to_606_rows(text_plain, fname))
 
         elif ext == ".pdf":
             extracted_text = ""
@@ -461,24 +724,35 @@ def process_uploaded_files(uploaded_files) -> pd.DataFrame:
 
     if not all_rows:
         return pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
-    return pd.DataFrame(all_rows, columns=COLUMNAS_MATRIZ_606)
 
-# --- VALIDADOR DGII Y REPORTE DE INCIDENCIAS ---
+    df_result = pd.DataFrame(all_rows, columns=COLUMNAS_MATRIZ_606)
+    return autocompletar_con_suplidores(df_result, empresa_rnc)
+
+# --- VALIDADOR TRIBUTARIO DGII (ESTRUCTURA + RETENCIONES ITBIS 30%/100% E ISR 2%/10%) ---
 def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
     incidencias = []
     if df.empty:
         return pd.DataFrame(columns=["Fila", "Archivo_Origen", "Campo", "Severidad", "Detalle_Error"])
 
+    tolerancia = 1.50
+
     for idx, row in df.iterrows():
         fila_num = idx + 1
         origen = str(row.get("Archivo_Origen", ""))
         rnc = re.sub(r"\D", "", str(row.get("RNC_Cedula", "")))
+        tipo_id = str(row.get("Tipo_Id", "")).strip()
+        tipo_bs = str(row.get("Tipo_Bienes_Servicios", "")).strip()
         ncf = str(row.get("NCF", "")).strip().upper()
         fecha = re.sub(r"\D", "", str(row.get("Fecha_Comprobante", "")))
-        tipo_bs = str(row.get("Tipo_Bienes_Servicios", "")).strip()
+
+        monto_serv = pd.to_numeric(row.get("Monto_Facturado_Servicios", 0), errors="coerce") or 0.0
         total = pd.to_numeric(row.get("Total_Monto_Facturado", 0), errors="coerce") or 0.0
         itbis = pd.to_numeric(row.get("ITBIS_Facturado", 0), errors="coerce") or 0.0
+        itbis_ret = pd.to_numeric(row.get("ITBIS_Retenido", 0), errors="coerce") or 0.0
+        tipo_isr = str(row.get("Tipo_Retencion_ISR", "")).strip().zfill(2) if str(row.get("Tipo_Retencion_ISR", "")).strip() else ""
+        monto_isr = pd.to_numeric(row.get("Monto_Retencion_Renta", 0), errors="coerce") or 0.0
 
+        # 1. Estructura DGII
         if len(rnc) not in (9, 11):
             incidencias.append({
                 "Fila": fila_num,
@@ -488,7 +762,7 @@ def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
                 "Detalle_Error": f"RNC/Cédula '{rnc}' inválido (debe tener 9 u 11 dígitos)."
             })
 
-        if not re.match(r"^(B01|B02|B11|B13|B14|B15|E31|E32|E41|E43|E44|E45)\d{8,10}$", ncf):
+        if not re.match(r"^(B01|B02|B03|B04|B11|B13|B14|B15|E31|E32|E33|E34|E41|E43|E44|E45)\d{8,10}$", ncf):
             incidencias.append({
                 "Fila": fila_num,
                 "Archivo_Origen": origen,
@@ -503,7 +777,7 @@ def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
                 "Archivo_Origen": origen,
                 "Campo": "Fecha_Comprobante",
                 "Severidad": "CRÍTICO",
-                "Detalle_Error": f"Fecha '{fecha}' inválida (debe ser AAAAMMDD, ej. 20261128)."
+                "Detalle_Error": f"Fecha '{fecha}' inválida (debe ser AAAAMMDD)."
             })
 
         if tipo_bs not in TIPOS_BIENES_SERVICIOS_606:
@@ -533,22 +807,139 @@ def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
                 "Detalle_Error": f"ITBIS ({itbis:,.2f}) supera el 18% del monto facturado ({total:,.2f})."
             })
 
+        # 2. Retención ITBIS (30% Servicios Profesionales Jurídicos / 100% Personas Físicas o B11/E41)
+        es_persona_fisica = (len(rnc) == 11 or tipo_id == "2")
+        es_compra_informal = ncf.startswith(("B11", "E41"))
+
+        if itbis > 0:
+            if es_persona_fisica or es_compra_informal:
+                esperado_100 = round(itbis, 2)
+                if abs(itbis_ret - esperado_100) > tolerancia:
+                    incidencias.append({
+                        "Fila": fila_num,
+                        "Archivo_Origen": origen,
+                        "Campo": "ITBIS_Retenido",
+                        "Severidad": "CRÍTICO",
+                        "Detalle_Error": f"Persona Física o NCF {ncf[:3]} exige retención del 100% ITBIS (Esperado: RD$ {esperado_100:,.2f} | Actual: RD$ {itbis_ret:,.2f})."
+                    })
+            elif monto_serv > 0 and itbis_ret > 0:
+                esperado_30 = round(itbis * 0.30, 2)
+                if abs(itbis_ret - esperado_30) > tolerancia and abs(itbis_ret - itbis) > tolerancia:
+                    incidencias.append({
+                        "Fila": fila_num,
+                        "Archivo_Origen": origen,
+                        "Campo": "ITBIS_Retenido",
+                        "Severidad": "ALERTA",
+                        "Detalle_Error": f"Retención ITBIS en servicio jurídico no coincide con 30% Norma 02-05 (Esperado: RD$ {esperado_30:,.2f} | Actual: RD$ {itbis_ret:,.2f})."
+                    })
+            elif monto_serv > 0 and tipo_bs in ("02", "03") and itbis_ret == 0:
+                incidencias.append({
+                    "Fila": fila_num,
+                    "Archivo_Origen": origen,
+                    "Campo": "ITBIS_Retenido",
+                    "Severidad": "ALERTA",
+                    "Detalle_Error": f"Servicio con ITBIS (RD$ {itbis:,.2f}) sin retención. Si es servicio profesional/alquiler, aplica 30% (RD$ {round(itbis * 0.30, 2):,.2f})."
+                })
+
+        # 3. Retención ISR (2% y 10%)
+        if monto_isr > 0 and not tipo_isr:
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "Tipo_Retencion_ISR",
+                "Severidad": "CRÍTICO",
+                "Detalle_Error": f"Existe retención ISR (RD$ {monto_isr:,.2f}) sin código Tipo_Retencion_ISR (01–08)."
+            })
+
+        if tipo_isr and tipo_isr not in TIPOS_RETENCION_ISR_606:
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "Tipo_Retencion_ISR",
+                "Severidad": "CRÍTICO",
+                "Detalle_Error": f"Código Tipo_Retencion_ISR '{tipo_isr}' inválido (debe ser 01 al 08)."
+            })
+
+        if tipo_isr in ("01", "02") and total > 0:
+            esperado_isr_10 = round(total * 0.10, 2)
+            if abs(monto_isr - esperado_isr_10) > tolerancia:
+                incidencias.append({
+                    "Fila": fila_num,
+                    "Archivo_Origen": origen,
+                    "Campo": "Monto_Retencion_Renta",
+                    "Severidad": "CRÍTICO",
+                    "Detalle_Error": f"Retención ISR código {tipo_isr} exige 10% (Esperado: RD$ {esperado_isr_10:,.2f} | Actual: RD$ {monto_isr:,.2f})."
+                })
+
+        if tipo_isr in ("03", "04") and total > 0:
+            esperado_isr_2 = round(total * 0.02, 2)
+            if abs(monto_isr - esperado_isr_2) > tolerancia:
+                incidencias.append({
+                    "Fila": fila_num,
+                    "Archivo_Origen": origen,
+                    "Campo": "Monto_Retencion_Renta",
+                    "Severidad": "CRÍTICO",
+                    "Detalle_Error": f"Retención ISR código {tipo_isr} exige 2% (Esperado: RD$ {esperado_isr_2:,.2f} | Actual: RD$ {monto_isr:,.2f})."
+                })
+
+        if es_persona_fisica and (monto_serv > 0 or tipo_bs in ("02", "03")) and monto_isr == 0 and total > 0:
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "Monto_Retencion_Renta",
+                "Severidad": "ALERTA",
+                "Detalle_Error": f"Persona Física ({rnc}) en servicio/alquiler sin retención ISR (10% = RD$ {round(total * 0.10, 2):,.2f} o 2% = RD$ {round(total * 0.02, 2):,.2f})."
+            })
+
     return pd.DataFrame(incidencias)
 
-# --- GENERACIÓN DE TXT OFICIAL DGII Y MATRIZ EXCEL (.XLSX) ---
+def aplicar_retenciones_automaticas(df: pd.DataFrame, tasa_isr_pf: float = 0.10, aplicar_30_juridico: bool = True) -> pd.DataFrame:
+    df_out = df.copy()
+    for idx, row in df_out.iterrows():
+        rnc = re.sub(r"\D", "", str(row.get("RNC_Cedula", "")))
+        ncf = str(row.get("NCF", "")).strip().upper()
+        tipo_bs = str(row.get("Tipo_Bienes_Servicios", "")).strip()
+        monto_serv = pd.to_numeric(row.get("Monto_Facturado_Servicios", 0), errors="coerce") or 0.0
+        total = pd.to_numeric(row.get("Total_Monto_Facturado", 0), errors="coerce") or 0.0
+        itbis = pd.to_numeric(row.get("ITBIS_Facturado", 0), errors="coerce") or 0.0
+
+        es_pf = (len(rnc) == 11 or str(row.get("Tipo_Id", "")).strip() == "2")
+        es_informal = ncf.startswith(("B11", "E41"))
+
+        if es_pf or es_informal:
+            if itbis > 0:
+                df_out.at[idx, "ITBIS_Retenido"] = round(itbis, 2)
+                df_out.at[idx, "ITBIS_por_Adelantar"] = 0.0
+            if total > 0 and (monto_serv > 0 or tipo_bs in ("02", "03")):
+                if tipo_bs == "03":
+                    df_out.at[idx, "Tipo_Retencion_ISR"] = "01"
+                    df_out.at[idx, "Monto_Retencion_Renta"] = round(total * 0.10, 2)
+                elif tasa_isr_pf == 0.10:
+                    df_out.at[idx, "Tipo_Retencion_ISR"] = "02"
+                    df_out.at[idx, "Monto_Retencion_Renta"] = round(total * 0.10, 2)
+                else:
+                    df_out.at[idx, "Tipo_Retencion_ISR"] = "03"
+                    df_out.at[idx, "Monto_Retencion_Renta"] = round(total * 0.02, 2)
+        elif aplicar_30_juridico and monto_serv > 0 and itbis > 0 and tipo_bs in ("02", "03"):
+            ret_30 = round(itbis * 0.30, 2)
+            df_out.at[idx, "ITBIS_Retenido"] = ret_30
+            df_out.at[idx, "ITBIS_por_Adelantar"] = round(itbis - ret_30, 2)
+
+    return df_out
+
+# --- GENERACIÓN DE TXT OFICIAL DGII (23 COLUMNAS) Y MATRIZ EXCEL (.XLSX) ---
 def generar_txt_dgii_606(empresa_rnc: str, periodo: str, df: pd.DataFrame) -> str:
     rnc_clean = re.sub(r"\D", "", empresa_rnc)
     periodo_clean = re.sub(r"\D", "", periodo)[:6]
     header = f"606|{rnc_clean}|{periodo_clean}|{len(df)}"
     lines = [header]
-    cols_dgii = COLUMNAS_MATRIZ_606[:-1]
     for _, row in df.iterrows():
         vals = []
-        for c in cols_dgii:
+        for c in COLS_OFICIALES_TXT:
             v = row.get(c, "")
             if pd.isna(v):
                 v = ""
-            if c.startswith("Monto_") or c.startswith("Total_") or c.startswith("ITBIS_") or c.startswith("ISR_") or c.startswith("Impuesto_") or c.startswith("Otros_"):
+            if any(c.startswith(p) for p in ("Monto_", "Total_", "ITBIS_", "ISR_", "Impuesto_", "Otros_")):
                 num = pd.to_numeric(v, errors="coerce")
                 vals.append(f"{0.0 if pd.isna(num) else num:.2f}")
             else:
@@ -559,26 +950,27 @@ def generar_txt_dgii_606(empresa_rnc: str, periodo: str, df: pd.DataFrame) -> st
 def generar_excel_matriz_606(empresa_rnc: str, razon_social: str, periodo: str, df: pd.DataFrame, df_incidencias: pd.DataFrame) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        # Hoja 1: Matriz Oficial 606
         df_export = df.copy()
         df_export.insert(0, "Empresa_RNC", empresa_rnc)
         df_export.insert(1, "Empresa_Nombre", razon_social)
         df_export.insert(2, "Periodo_Fiscal", periodo)
         df_export.to_excel(writer, sheet_name="Matriz_DGII_606", index=False)
 
-        # Hoja 2: Resumen Acumulado de Gastos por Categoría DGII
         df_calc = df.copy()
         df_calc["Total_Monto_Facturado"] = pd.to_numeric(df_calc["Total_Monto_Facturado"], errors="coerce").fillna(0.0)
         df_calc["ITBIS_Facturado"] = pd.to_numeric(df_calc["ITBIS_Facturado"], errors="coerce").fillna(0.0)
+        df_calc["ITBIS_Retenido"] = pd.to_numeric(df_calc["ITBIS_Retenido"], errors="coerce").fillna(0.0)
+        df_calc["Monto_Retencion_Renta"] = pd.to_numeric(df_calc["Monto_Retencion_Renta"], errors="coerce").fillna(0.0)
         df_calc["Concepto_DGII"] = df_calc["Tipo_Bienes_Servicios"].astype(str).map(TIPOS_BIENES_SERVICIOS_606).fillna("Sin Clasificar")
-        resumen_gastos = (
-            df_calc.groupby("Concepto_DGII", as_index=False)[["Total_Monto_Facturado", "ITBIS_Facturado"]]
-            .sum()
-            .rename(columns={"Total_Monto_Facturado": "Total_Gasto_Facturado", "ITBIS_Facturado": "Total_ITBIS"})
-        )
-        resumen_gastos.to_excel(writer, sheet_name="Resumen_Gastos_DGII", index=False)
 
-        # Hoja 3: Reporte de Incidencias y Fallos
+        resumen_gastos = (
+            df_calc.groupby("Concepto_DGII", as_index=False)[
+                ["Total_Monto_Facturado", "ITBIS_Facturado", "ITBIS_Retenido", "Monto_Retencion_Renta"]
+            ]
+            .sum()
+        )
+        resumen_gastos.to_excel(writer, sheet_name="Resumen_Gastos_Retenciones", index=False)
+
         if df_incidencias.empty:
             pd.DataFrame([{"Estado": "SIN INCIDENCIAS - LISTO PARA ENVÍO DGII"}]).to_excel(writer, sheet_name="Reporte_Incidencias", index=False)
         else:
@@ -587,7 +979,7 @@ def generar_excel_matriz_606(empresa_rnc: str, razon_social: str, periodo: str, 
     return output.getvalue()
 
 # ==============================================================================
-# PANTALLA DE LOGIN MASTER (SI NO ESTÁ AUTENTICADO)
+# PANTALLA DE ACCESO MASTER
 # ==============================================================================
 if not st.session_state.authenticated:
     st.title("BASA Enterprise - Sistema Multiempresa Formato 606 DGII")
@@ -659,7 +1051,7 @@ if not st.session_state.authenticated:
     st.stop()
 
 # ==============================================================================
-# BARRA LATERAL: MULTIEMPRESA + PERÍODO FISCAL + AUTOGUÍA
+# PANEL LATERAL: MULTIEMPRESA + PERÍODO FISCAL + AUTOGUÍA
 # ==============================================================================
 with st.sidebar:
     st.markdown(f"**Usuario Master:** `{st.session_state.active_username}`")
@@ -696,12 +1088,12 @@ with st.sidebar:
     st.subheader("Autoguía del Sistema")
     st.markdown("""
     **Flujo Operativo Completo:**
-    1. **Carga Multiformato:** Sube uno o varios archivos (**PDF, JPG, PNG, Excel, Word, CSV o TXT DGII**) en la pestaña *Carga y Validación*.
-    2. **Corrección en Línea:** Revisa el **Reporte de Incidencias** y edita, corrige o borra filas directamente en la tabla.
-    3. **Exportación Oficial:** Descarga el **TXT DGII 606** o la **Matriz Excel (.xlsx)** lista para llenado.
-    4. **Histórico y Trabajos Viejos:** Guarda el mes cerrado o importa `.txt` enviados anteriormente para consultarlos o reabrirlos.
-    5. **Ingresos, Egresos y Gastos DGII:** Registra ingresos del período y visualiza el estado financiero junto con el acumulado por categoría `01` a `11`.
-    6. **Motor Clásico JS:** Accede a los botones originales (**Iniciar**, **Descargar log**, **Limpiar log**) en la última pestaña.
+    1. **Carga Multiformato + OCR RD:** Sube uno o varios archivos (**PDF, JPG, PNG, Excel, Word, CSV o TXT DGII**). Detecta e-CF (`E31`–`E45`), ITBIS 18%, Propina 10% e ISC.
+    2. **Suplidores Frecuentes:** Autocompleta Razón Social, Gasto DGII y % de Retención por empresa.
+    3. **Validador y Retenciones:** Audita retenciones de ITBIS (`30%`/`100%`) e ISR (`2%`/`10%`) y permite corregir en línea.
+    4. **Exportación Oficial:** Descarga el `.txt` DGII (23 campos) y la Matriz Excel (`.xlsx`).
+    5. **Histórico y Estados:** Guarda cierres mensuales, importa `.txt` enviados y emite el Estado de Ingresos y Egresos.
+    6. **Consola Clásica JS:** Accede a **Iniciar**, **Descargar log** y **Limpiar log** en la pestaña 5.
     """)
 
 # ==============================================================================
@@ -713,18 +1105,19 @@ if "matriz_actual" not in st.session_state:
 st.title(f"BASA 606 Enterprise — {empresa_nombre_activa}")
 st.caption(f"RNC: {empresa_rnc_activa} | Período Activo: {periodo_activo}")
 
-tab1, tab2, tab3, tab4 = st.tabs([
-    "1. Importación Multiformato, Validación y Matriz 606",
-    "2. Histórico Mensual e Importar TXT Enviados",
-    "3. Estado de Ingresos y Egresos + Gastos DGII",
-    "4. Consola Clásica (Iniciar / Descargar log / Limpiar log)"
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "1. Carga Multiformato, Validación y Matriz 606",
+    "2. Suplidores Frecuentes por Empresa",
+    "3. Histórico Mensual e Importar TXT Enviados",
+    "4. Estado de Ingresos y Egresos + Gastos DGII",
+    "5. Consola Clásica (Iniciar / Descargar log / Limpiar log)"
 ])
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 1: IMPORTACIÓN MULTIFORMATO + VALIDACIÓN + EDICIÓN EN LÍNEA + EXCEL
+# PESTAÑA 1: CARGA MULTIFORMATO + RETENCIONES + VALIDACIÓN + EDICIÓN EN LÍNEA
 # ------------------------------------------------------------------------------
 with tab1:
-    st.subheader("Importación Multiarchivo y Multiformato")
+    st.subheader("Importación Multiarchivo y Multiformato (OCR Especializado RD)")
     archivos = st.file_uploader(
         "Selecciona uno o múltiples archivos (PDF, JPG, PNG, Excel, Word, CSV, TXT):",
         type=["pdf", "jpg", "jpeg", "png", "webp", "xlsx", "xls", "docx", "doc", "csv", "txt"],
@@ -735,7 +1128,7 @@ with tab1:
     with col_imp1:
         if st.button("Procesar e Importar Archivos Seleccionados", type="primary", use_container_width=True):
             if archivos:
-                df_nuevo = process_uploaded_files(archivos)
+                df_nuevo = process_uploaded_files(archivos, empresa_rnc_activa)
                 if not df_nuevo.empty:
                     st.session_state.matriz_actual = pd.concat(
                         [st.session_state.matriz_actual, df_nuevo], ignore_index=True
@@ -759,9 +1152,29 @@ with tab1:
             st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
             st.rerun()
 
+    with st.expander("Asistente Automático de Retenciones DGII (ITBIS 30%/100% e ISR 2%/10%)", expanded=False):
+        c_ret1, c_ret2, c_ret3 = st.columns([2, 2, 2])
+        with c_ret1:
+            tasa_pf_sel = st.selectbox(
+                "Tasa ISR por defecto para Personas Físicas:",
+                [("10% Honorarios Profesionales (Código 02)", 0.10), ("2% Servicios Técnicos / Otras Rentas (Código 03)", 0.02)],
+                format_func=lambda x: x[0]
+            )
+        with c_ret2:
+            ret_30_check = st.checkbox("Aplicar 30% ITBIS a servicios de Personas Jurídicas (Norma 02-05)", value=True)
+        with c_ret3:
+            if st.button("Aplicar Retenciones a la Matriz Actual", use_container_width=True):
+                if not st.session_state.matriz_actual.empty:
+                    st.session_state.matriz_actual = aplicar_retenciones_automaticas(
+                        st.session_state.matriz_actual,
+                        tasa_isr_pf=tasa_pf_sel[1],
+                        aplicar_30_juridico=ret_30_check
+                    )
+                    st.success("Retenciones calculadas y aplicadas según reglas DGII.")
+                    st.rerun()
+
     st.divider()
 
-    # Validación y Reporte de Incidencias en tiempo real
     df_incidencias = validar_matriz_606(st.session_state.matriz_actual)
 
     m1, m2, m3, m4 = st.columns(4)
@@ -790,7 +1203,6 @@ with tab1:
     )
     st.session_state.matriz_actual = df_editado
 
-    # Revalida tras edición en línea para exportación limpia
     df_incidencias_post = validar_matriz_606(st.session_state.matriz_actual)
 
     st.divider()
@@ -841,9 +1253,117 @@ with tab1:
             )
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 2: HISTÓRICO MENSUAL, TRABAJOS VIEJOS E IMPORTAR TXT ENVIADO
+# PESTAÑA 2: CATÁLOGO DE SUPLIDORES FRECUENTES POR EMPRESA
 # ------------------------------------------------------------------------------
 with tab2:
+    st.subheader(f"Catálogo de Suplidores Frecuentes — {empresa_nombre_activa}")
+    st.caption("Cada factura importada cuyo RNC/Cédula coincida con este catálogo heredará automáticamente su Razón Social, Tipo de Gasto DGII y Retenciones.")
+
+    with st.form("form_suplidor_frecuente"):
+        c_s1, c_s2, c_s3 = st.columns([1.5, 2.5, 2])
+        with c_s1:
+            sup_rnc = st.text_input("RNC / Cédula del Suplidor:")
+        with c_s2:
+            sup_razon = st.text_input("Razón Social / Nombre del Suplidor:")
+        with c_s3:
+            sup_tipo_bs = st.selectbox(
+                "Tipo de Gasto DGII (606):",
+                list(TIPOS_BIENES_SERVICIOS_606.keys()),
+                format_func=lambda k: TIPOS_BIENES_SERVICIOS_606[k],
+                index=1
+            )
+
+        c_s4, c_s5, c_s6, c_s7 = st.columns([1.5, 1.5, 2, 1.5])
+        with c_s4:
+            sup_forma_pago = st.selectbox(
+                "Forma de Pago Habitual:",
+                list(FORMAS_PAGO_606.keys()),
+                format_func=lambda k: FORMAS_PAGO_606[k],
+                index=1
+            )
+        with c_s5:
+            sup_pct_itbis = st.selectbox(
+                "% Retención ITBIS:",
+                [0.0, 30.0, 100.0],
+                format_func=lambda x: f"{int(x)}%"
+            )
+        with c_s6:
+            sup_tipo_isr = st.selectbox(
+                "Código Retención ISR:",
+                ["", "01", "02", "03", "04", "07"],
+                format_func=lambda k: "Sin retención ISR" if k == "" else TIPOS_RETENCION_ISR_606[k]
+            )
+        with c_s7:
+            sup_pct_isr = st.selectbox(
+                "% Retención ISR:",
+                [0.0, 2.0, 5.0, 10.0],
+                format_func=lambda x: f"{int(x)}%"
+            )
+
+        if st.form_submit_button("Guardar / Actualizar Suplidor Frecuente", type="primary"):
+            rnc_limpio = re.sub(r"\D", "", sup_rnc)
+            if len(rnc_limpio) in (9, 11) and sup_razon.strip():
+                upsert_suplidor_frecuente(
+                    empresa_rnc_activa,
+                    rnc_limpio,
+                    sup_razon,
+                    sup_tipo_bs,
+                    sup_forma_pago,
+                    sup_pct_itbis,
+                    sup_tipo_isr,
+                    sup_pct_isr
+                )
+                st.success(f"Suplidor '{sup_razon.upper()}' guardado para {empresa_nombre_activa}.")
+                st.rerun()
+            else:
+                st.error("Verifica que el RNC/Cédula tenga 9 u 11 dígitos y que la Razón Social no esté vacía.")
+
+    st.divider()
+    df_sup_empresa = get_suplidores_empresa(empresa_rnc_activa)
+
+    if df_sup_empresa.empty:
+        st.info("Aún no hay suplidores frecuentes registrados para esta empresa.")
+    else:
+        st.dataframe(df_sup_empresa, use_container_width=True, hide_index=True)
+
+        col_act1, col_act2, col_act3 = st.columns([2, 2, 2])
+        with col_act1:
+            if st.button("Aplicar Catálogo a Facturas en Mesa Actual", use_container_width=True):
+                if not st.session_state.matriz_actual.empty:
+                    st.session_state.matriz_actual = autocompletar_con_suplidores(
+                        st.session_state.matriz_actual, empresa_rnc_activa
+                    )
+                    st.success("Mesa de trabajo actualizada con los datos del catálogo de suplidores.")
+                else:
+                    st.warning("No hay facturas cargadas en la mesa de trabajo.")
+
+        with col_act2:
+            out_sup = io.BytesIO()
+            with pd.ExcelWriter(out_sup, engine="openpyxl") as writer:
+                df_sup_empresa.to_excel(writer, sheet_name="Suplidores_Frecuentes", index=False)
+            st.download_button(
+                "Exportar Catálogo a Excel (.xlsx)",
+                data=out_sup.getvalue(),
+                file_name=f"Suplidores_606_{empresa_rnc_activa}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+
+        with col_act3:
+            sup_del_id = st.selectbox(
+                "Eliminar suplidor (ID):",
+                df_sup_empresa["id"].tolist(),
+                format_func=lambda x: f"ID {x} - {df_sup_empresa[df_sup_empresa['id']==x]['razon_social'].values[0]}"
+            )
+            if st.button("Borrar Suplidor Seleccionado", use_container_width=True):
+                delete_suplidor_frecuente(int(sup_del_id))
+                st.warning("Suplidor eliminado.")
+                st.rerun()
+
+# ------------------------------------------------------------------------------
+# PESTAÑA 3: HISTÓRICO MENSUAL, TRABAJOS VIEJOS E IMPORTAR TXT ENVIADO
+# ------------------------------------------------------------------------------
+with tab3:
     st.subheader("Importar Archivo TXT 606 Enviado Anteriormente (Trabajos Viejos)")
     col_old1, col_old2, col_old3 = st.columns([2, 2, 2])
     with col_old1:
@@ -857,6 +1377,7 @@ with tab2:
         if txt_viejo is not None:
             contenido_txt = txt_viejo.read().decode("utf-8", errors="ignore")
             df_txt_old = pd.DataFrame(parse_text_to_606_rows(contenido_txt, txt_viejo.name), columns=COLUMNAS_MATRIZ_606)
+            df_txt_old = autocompletar_con_suplidores(df_txt_old, empresa_rnc_activa)
             if not df_txt_old.empty:
                 save_historico_lote(
                     empresa_rnc_activa,
@@ -927,9 +1448,9 @@ with tab2:
                 st.rerun()
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 3: ESTADO DE INGRESOS Y EGRESOS + ACUMULADO DE GASTOS SEGÚN DGII
+# PESTAÑA 4: ESTADO DE INGRESOS Y EGRESOS + ACUMULADO DE GASTOS SEGÚN DGII
 # ------------------------------------------------------------------------------
-with tab3:
+with tab4:
     st.subheader("Registro de Ingresos y Egresos Complementarios")
     with st.form("form_movimiento_financiero"):
         c_m1, c_m2, c_m3, c_m4 = st.columns(4)
@@ -956,7 +1477,6 @@ with tab3:
                 st.success("Movimiento registrado.")
                 st.rerun()
 
-    # Consolidación de Histórico 606 + Mesa Actual + Ingresos/Egresos
     conn = sqlite3.connect(DB_PATH)
     df_movs = pd.read_sql_query(
         "SELECT id, periodo, tipo_movimiento, concepto, categoria_dgii, monto, itbis, fecha FROM ingresos_egresos WHERE empresa_rnc = ?",
@@ -965,7 +1485,6 @@ with tab3:
     )
     conn.close()
 
-    # Acumular todos los gastos del histórico 606 de la empresa
     df_hist_all = get_historico_empresa(empresa_rnc_activa)
     frames_606 = []
     for _, hrow in df_hist_all.iterrows():
@@ -1002,7 +1521,6 @@ with tab3:
         )
         st.dataframe(df_acum_dgii, use_container_width=True, hide_index=True)
 
-        # Descarga del Estado de Ingresos y Egresos en Excel
         out_estado = io.BytesIO()
         with pd.ExcelWriter(out_estado, engine="openpyxl") as writer:
             pd.DataFrame([
@@ -1026,9 +1544,9 @@ with tab3:
         st.info("No hay gastos registrados aún para acumular por categoría DGII.")
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 4: CONSOLA ORIGINAL HTML/JS (INICIAR / DESCARGAR LOG / LIMPIAR LOG)
+# PESTAÑA 5: CONSOLA CLÁSICA (INICIAR / DESCARGAR LOG / LIMPIAR LOG)
 # ------------------------------------------------------------------------------
-with tab4:
+with tab5:
     st.subheader("Generador Clásico en Tiempo Real (index.html + generatorLine.js)")
     html_path = os.path.join(BASE_DIR, "index.html")
     js_path = os.path.join(BASE_DIR, "generatorLine.js")
