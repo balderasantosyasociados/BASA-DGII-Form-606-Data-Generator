@@ -1,5 +1,4 @@
 import os
-import json
 import hashlib
 import streamlit as st
 import streamlit.components.v1 as components
@@ -10,7 +9,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Estilo limpio en modo claro (fondo blanco, texto negro) y ajuste de altura completa
+# Estilo limpio en modo claro (fondo blanco/gris suave, texto oscuro) y ajuste de pantalla completa
 st.markdown("""
 <style>
     .stApp {
@@ -30,30 +29,27 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CREDS_FILE = os.path.join(BASE_DIR, "master_credentials.json")
 
-# --- GESTIÓN DE CREDENCIALES MASTER ---
+# --- GESTIÓN DE CREDENCIALES MASTER CON ST.SECRETS ---
 def hash_text(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
-def load_credentials():
-    if os.path.exists(CREDS_FILE):
-        with open(CREDS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    # Credenciales iniciales por defecto
-    default_data = {
-        "username": "master",
-        "password_hash": hash_text("BASA2026"),
-        "recovery_key_hash": hash_text("BASA-RECUPERAR-606")
-    }
-    save_credentials(default_data)
-    return default_data
+def init_master_credentials():
+    # Lee desde st.secrets["master_auth"] si está configurado en Streamlit Cloud;
+    # si aún no se configura, usa valores iniciales seguros de respaldo.
+    auth_secrets = st.secrets.get("master_auth", {})
+    default_user = str(auth_secrets.get("username", "master")).strip()
+    default_pass = str(auth_secrets.get("password", "BASA2026")).strip()
+    default_recovery = str(auth_secrets.get("recovery_code", "BASA-RECUPERAR-606")).strip()
 
-def save_credentials(data: dict):
-    with open(CREDS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    if "active_username" not in st.session_state:
+        st.session_state.active_username = default_user
+    if "active_password_hash" not in st.session_state:
+        st.session_state.active_password_hash = hash_text(default_pass)
+    if "active_recovery_hash" not in st.session_state:
+        st.session_state.active_recovery_hash = hash_text(default_recovery)
 
-creds = load_credentials()
+init_master_credentials()
 
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
@@ -76,38 +72,44 @@ if not st.session_state.authenticated:
             submitted = st.form_submit_button("Entrar al Sistema")
 
             if submitted:
-                if user_input.strip() == creds["username"] and hash_text(pass_input) == creds["password_hash"]:
+                if (
+                    user_input.strip() == st.session_state.active_username
+                    and hash_text(pass_input) == st.session_state.active_password_hash
+                ):
                     st.session_state.authenticated = True
                     st.rerun()
                 else:
                     st.error("Usuario o contraseña incorrectos.")
 
-        st.info("Acceso inicial por defecto — Usuario: `master` | Clave: `BASA2026` | Código de recuperación: `BASA-RECUPERAR-606` (cámbialos en la pestaña siguiente).")
+        if "master_auth" not in st.secrets:
+            st.info("Modo respaldo activo — Usuario: `master` | Clave: `BASA2026` | Código de recuperación: `BASA-RECUPERAR-606`. Configura `[master_auth]` en Streamlit Secrets para hacerlo permanente.")
 
     with tab_change:
         with st.form("change_pass_form"):
             curr_user = st.text_input("Usuario actual")
             curr_pass = st.text_input("Clave actual", type="password")
-            new_user = st.text_input("Nuevo nombre de usuario (opcional, dejar igual si no cambia)", value=creds["username"])
+            new_user = st.text_input("Nuevo nombre de usuario (opcional)", value=st.session_state.active_username)
             new_pass = st.text_input("Nueva clave", type="password")
             confirm_pass = st.text_input("Confirmar nueva clave", type="password")
             new_recovery = st.text_input("Nuevo código maestro de recuperación (opcional)", type="password")
-            btn_change = st.form_submit_button("Guardar Cambios")
+            btn_change = st.form_submit_button("Guardar Cambios en Sesión")
 
             if btn_change:
-                if curr_user.strip() != creds["username"] or hash_text(curr_pass) != creds["password_hash"]:
+                if (
+                    curr_user.strip() != st.session_state.active_username
+                    or hash_text(curr_pass) != st.session_state.active_password_hash
+                ):
                     st.error("El usuario o la clave actual no son válidos.")
                 elif len(new_pass) < 4:
                     st.warning("La nueva clave debe tener al menos 4 caracteres.")
                 elif new_pass != confirm_pass:
                     st.error("La nueva clave y su confirmación no coinciden.")
                 else:
-                    creds["username"] = new_user.strip() or creds["username"]
-                    creds["password_hash"] = hash_text(new_pass)
+                    st.session_state.active_username = new_user.strip() or st.session_state.active_username
+                    st.session_state.active_password_hash = hash_text(new_pass)
                     if new_recovery.strip():
-                        creds["recovery_key_hash"] = hash_text(new_recovery)
-                    save_credentials(creds)
-                    st.success("Credenciales Master actualizadas correctamente.")
+                        st.session_state.active_recovery_hash = hash_text(new_recovery)
+                    st.success("Clave actualizada para esta sesión. Para que el cambio sobreviva a reinicios del servidor, actualiza también [master_auth] en Settings > Secrets de Streamlit Cloud.")
 
     with tab_recover:
         with st.form("recover_form"):
@@ -117,20 +119,19 @@ if not st.session_state.authenticated:
             btn_recover = st.form_submit_button("Restablecer Acceso")
 
             if btn_recover:
-                if hash_text(rec_code) != creds["recovery_key_hash"]:
+                if hash_text(rec_code) != st.session_state.active_recovery_hash:
                     st.error("Código maestro de recuperación inválido.")
                 elif len(reset_pass) < 4 or reset_pass != reset_confirm:
                     st.error("Verifica que la nueva clave tenga al menos 4 caracteres y coincida.")
                 else:
-                    creds["password_hash"] = hash_text(reset_pass)
-                    save_credentials(creds)
-                    st.success("Clave restablecida. Ya puedes iniciar sesión en la primera pestaña.")
+                    st.session_state.active_password_hash = hash_text(reset_pass)
+                    st.success("Clave restablecida para esta sesión. Ya puedes iniciar sesión en la primera pestaña (recuerda actualizarla en Settings > Secrets si deseas que sea permanente).")
 
     st.stop()
 
 # --- PANEL LATERAL CON AUTOGUÍA Y CONTROL DE SESIÓN ---
 with st.sidebar:
-    st.markdown(f"**Usuario activo:** `{creds['username']}`")
+    st.markdown(f"**Usuario activo:** `{st.session_state.active_username}`")
     if st.button("Cerrar Sesión", use_container_width=True):
         st.session_state.authenticated = False
         st.rerun()
