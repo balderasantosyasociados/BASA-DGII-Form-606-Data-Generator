@@ -1,6 +1,7 @@
 import os
 import re
 import io
+import base64
 import sqlite3
 import hashlib
 from datetime import datetime
@@ -8,7 +9,12 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-# Motores opcionales de lectura multiformato (PDF, Word, OCR Imágenes)
+# --- IMPORTACIONES SEGURAS DE MOTORES DOCUMENTALES ---
+try:
+    import pdfplumber
+except Exception:
+    pdfplumber = None
+
 try:
     from pypdf import PdfReader
 except Exception:
@@ -16,19 +22,41 @@ except Exception:
 
 try:
     import docx
+    from docx.shared import Pt
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
 except Exception:
     docx = None
 
 try:
+    import chardet
+except Exception:
+    chardet = None
+
+try:
     from PIL import Image
-    from rapidocr_onnxruntime import RapidOCR
-    ocr_engine = RapidOCR()
 except Exception:
     Image = None
-    ocr_engine = None
+
+try:
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib import colors
+    reportlab_ok = True
+except Exception:
+    reportlab_ok = False
+
+@st.cache_resource(show_spinner=False)
+def get_ocr_engine():
+    """Carga diferida y en caché del motor OCR para evitar sobrecarga de RAM al arrancar."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        return RapidOCR()
+    except Exception:
+        return None
 
 st.set_page_config(
-    page_title="BASA DGII Form 606 Enterprise",
+    page_title="BASA DGII Form 606 Enterprise AI",
     layout="wide",
     initial_sidebar_state="expanded"
 )
@@ -45,21 +73,31 @@ st.markdown("""
         color: #111827;
     }
     .block-container {
-        padding-top: 1.4rem;
+        padding-top: 1.3rem;
         padding-bottom: 1.5rem;
         max-width: 100%;
     }
     div[data-testid="stMetric"] {
         background-color: #F9FAFB;
-        border: 1px solid #E5E7EB;
+        border: 1px solid #D1D5DB;
         padding: 12px;
         border-radius: 8px;
+    }
+    .ai-guide-box {
+        background-color: #F3F4F6;
+        border-left: 4px solid #111827;
+        padding: 12px 16px;
+        border-radius: 6px;
+        margin-bottom: 12px;
+        color: #111827;
     }
 </style>
 """, unsafe_allow_html=True)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "basa_606_enterprise.db")
+DB_PATH = os.path.join(BASE_DIR, "basa_606_produccion.db")
+EVIDENCIAS_DIR = os.path.join(BASE_DIR, "evidencias_soportes")
+os.makedirs(EVIDENCIAS_DIR, exist_ok=True)
 
 # --- CATÁLOGOS OFICIALES DGII FORMATO 606 ---
 TIPOS_BIENES_SERVICIOS_606 = {
@@ -74,6 +112,29 @@ TIPOS_BIENES_SERVICIOS_606 = {
     "09": "09 - Compras y Gastos que formarán parte del Costo de Venta",
     "10": "10 - Adquisiciones de Activos",
     "11": "11 - Gastos de Seguros",
+}
+
+TIPOS_NCF_DGII = {
+    "B01": "B01 - Crédito Fiscal",
+    "B02": "B02 - Factura de Consumo",
+    "B03": "B03 - Nota de Débito",
+    "B04": "B04 - Nota de Crédito",
+    "B11": "B11 - Comprobante de Compras (Proveedores Informales)",
+    "B13": "B13 - Comprobante para Gastos Menores",
+    "B14": "B14 - Regímenes Especiales de Tributación",
+    "B15": "B15 - Comprobante Gubernamental",
+    "B16": "B16 - Comprobante para Exportaciones",
+    "B17": "B17 - Comprobante para Pagos al Exterior",
+    "E31": "E31 - e-CF Crédito Fiscal Electrónico",
+    "E32": "E32 - e-CF Consumo Electrónico",
+    "E33": "E33 - e-CF Nota de Débito Electrónica",
+    "E34": "E34 - e-CF Nota de Crédito Electrónica",
+    "E41": "E41 - e-CF Compras Electrónico (Proveedores Informales)",
+    "E43": "E43 - e-CF Gastos Menores Electrónico",
+    "E44": "E44 - e-CF Regímenes Especiales Electrónico",
+    "E45": "E45 - e-CF Gubernamental Electrónico",
+    "E46": "E46 - e-CF Exportaciones Electrónico",
+    "E47": "E47 - e-CF Pagos al Exterior Electrónico",
 }
 
 FORMAS_PAGO_606 = {
@@ -97,7 +158,6 @@ TIPOS_RETENCION_ISR_606 = {
     "08": "08 - Juegos Telefónicos (5%)",
 }
 
-# Las 23 columnas exactas requeridas por la Oficina Virtual DGII para el TXT 606
 COLS_OFICIALES_TXT = [
     "RNC_Cedula",
     "Tipo_Id",
@@ -124,8 +184,9 @@ COLS_OFICIALES_TXT = [
     "Forma_Pago",
 ]
 
-# Columnas en mesa de trabajo (incluye Nombre_Suplidor y Archivo_Origen para auditoría visual)
-COLUMNAS_MATRIZ_606 = [
+COLUMNAS_TRABAJO = [
+    "Secuencia",
+    "Referencia",
     "RNC_Cedula",
     "Nombre_Suplidor",
     "Tipo_Id",
@@ -150,32 +211,11 @@ COLUMNAS_MATRIZ_606 = [
     "Otros_Impuestos_Tasas",
     "Monto_Propina_Legal",
     "Forma_Pago",
-    "Archivo_Origen",
+    "Soporte_Archivo",
+    "Soporte_ID",
 ]
 
-# --- SEGURIDAD MASTER CON ST.SECRETS ---
-def hash_text(text: str) -> str:
-    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
-
-def init_master_credentials():
-    auth_secrets = st.secrets.get("master_auth", {})
-    default_user = str(auth_secrets.get("username", "master")).strip()
-    default_pass = str(auth_secrets.get("password", "BASA2026")).strip()
-    default_recovery = str(auth_secrets.get("recovery_code", "BASA-RECUPERAR-606")).strip()
-
-    if "active_username" not in st.session_state:
-        st.session_state.active_username = default_user
-    if "active_password_hash" not in st.session_state:
-        st.session_state.active_password_hash = hash_text(default_pass)
-    if "active_recovery_hash" not in st.session_state:
-        st.session_state.active_recovery_hash = hash_text(default_recovery)
-
-init_master_credentials()
-
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-
-# --- BASE DE DATOS MULTIEMPRESA, HISTÓRICO Y SUPLIDORES ---
+# --- BASE DE DATOS SQLITE CON AUTOGUARDADO ---
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -184,36 +224,39 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             rnc TEXT UNIQUE NOT NULL,
             razon_social TEXT NOT NULL,
+            usuario_responsable TEXT DEFAULT '',
             actividad TEXT DEFAULT '',
             creado_en TEXT NOT NULL
         )
     """)
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS historico_606 (
+        CREATE TABLE IF NOT EXISTS soportes_evidencias (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             empresa_rnc TEXT NOT NULL,
             periodo TEXT NOT NULL,
-            tipo_registro TEXT NOT NULL,
+            referencia TEXT NOT NULL,
+            nombre_archivo TEXT NOT NULL,
+            extension TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            sha256_hash TEXT NOT NULL,
+            texto_transcrito TEXT DEFAULT '',
+            ruta_disco TEXT NOT NULL,
+            contenido_blob BLOB NOT NULL,
+            subido_en TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS historico_operaciones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_rnc TEXT NOT NULL,
+            periodo TEXT NOT NULL,
+            fase_origen TEXT NOT NULL,
             etiqueta TEXT NOT NULL,
             total_registros INTEGER NOT NULL,
             total_facturado REAL NOT NULL,
             total_itbis REAL NOT NULL,
             datos_json TEXT NOT NULL,
             guardado_en TEXT NOT NULL
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS ingresos_egresos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            empresa_rnc TEXT NOT NULL,
-            periodo TEXT NOT NULL,
-            tipo_movimiento TEXT NOT NULL,
-            concepto TEXT NOT NULL,
-            categoria_dgii TEXT NOT NULL,
-            monto REAL NOT NULL,
-            itbis REAL NOT NULL,
-            fecha TEXT NOT NULL,
-            referencia TEXT DEFAULT ''
         )
     """)
     cur.execute("""
@@ -234,56 +277,170 @@ def init_db():
     cur.execute("SELECT COUNT(*) FROM empresas")
     if cur.fetchone()[0] == 0:
         cur.execute(
-            "INSERT INTO empresas (rnc, razon_social, actividad, creado_en) VALUES (?, ?, ?, ?)",
-            ("133378711", "BALDERA SANTOS Y ASOCIADOS, SRL", "Contabilidad, Auditoría Forense y Consultoría Fiscal", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            "INSERT INTO empresas (rnc, razon_social, usuario_responsable, actividad, creado_en) VALUES (?, ?, ?, ?, ?)",
+            (
+                "133378711",
+                "BALDERA SANTOS Y ASOCIADOS, SRL",
+                "Usuario Principal",
+                "Contabilidad, Auditoría Forense y Consultoría Fiscal",
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            )
         )
     conn.commit()
     conn.close()
 
 init_db()
 
-def get_empresas():
+def get_empresas() -> pd.DataFrame:
     conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query("SELECT id, rnc, razon_social, actividad, creado_en FROM empresas ORDER BY razon_social", conn)
+    df = pd.read_sql_query("SELECT id, rnc, razon_social, usuario_responsable, actividad, creado_en FROM empresas ORDER BY id DESC", conn)
     conn.close()
     return df
 
-def add_empresa(rnc: str, razon_social: str, actividad: str):
+def registrar_o_actualizar_empresa(rnc: str, razon_social: str, usuario_resp: str, actividad: str):
+    rnc_clean = re.sub(r"\D", "", rnc)
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute(
-        "INSERT OR REPLACE INTO empresas (rnc, razon_social, actividad, creado_en) VALUES (?, ?, ?, ?)",
-        (re.sub(r"\D", "", rnc), razon_social.strip().upper(), actividad.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    )
+    cur.execute("""
+        INSERT INTO empresas (rnc, razon_social, usuario_responsable, actividad, creado_en)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(rnc) DO UPDATE SET
+            razon_social = excluded.razon_social,
+            usuario_responsable = excluded.usuario_responsable,
+            actividad = excluded.actividad
+    """, (rnc_clean, razon_social.strip().upper(), usuario_resp.strip(), actividad.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
     conn.close()
 
-def get_suplidores_empresa(empresa_rnc: str) -> pd.DataFrame:
+def guardar_soporte_evidencia(empresa_rnc: str, periodo: str, referencia: str, nombre_archivo: str, raw_bytes: bytes, texto_transcrito: str) -> int:
+    ext = os.path.splitext(nombre_archivo)[1].lower()
+    mime_map = {
+        ".pdf": "application/pdf",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xls": "application/vnd.ms-excel",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".doc": "application/msword",
+        ".csv": "text/csv",
+        ".txt": "text/plain",
+    }
+    mime_type = mime_map.get(ext, "application/octet-stream")
+    sha_hash = hashlib.sha256(raw_bytes).hexdigest()
+    safe_name = f"{empresa_rnc}_{periodo}_{referencia}_{re.sub(r'[^A-Za-z0-9_.-]', '_', nombre_archivo)}"
+    ruta_disco = os.path.join(EVIDENCIAS_DIR, safe_name)
+    with open(ruta_disco, "wb") as f_out:
+        f_out.write(raw_bytes)
+
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO soportes_evidencias (
+            empresa_rnc, periodo, referencia, nombre_archivo, extension,
+            mime_type, sha256_hash, texto_transcrito, ruta_disco, contenido_blob, subido_en
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        empresa_rnc, periodo, referencia, nombre_archivo, ext,
+        mime_type, sha_hash, texto_transcrito, ruta_disco, raw_bytes,
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    soporte_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return int(soporte_id)
+
+def get_soportes_empresa(empresa_rnc: str) -> pd.DataFrame:
     conn = sqlite3.connect(DB_PATH)
     df = pd.read_sql_query(
-        """
-        SELECT id, suplidor_rnc, razon_social, tipo_bienes_servicios, forma_pago,
-               pct_retencion_itbis, tipo_retencion_isr, pct_retencion_isr, actualizado_en
-        FROM suplidores_frecuentes
-        WHERE empresa_rnc = ?
-        ORDER BY razon_social
-        """,
+        "SELECT id, periodo, referencia, nombre_archivo, extension, mime_type, sha256_hash, subido_en FROM soportes_evidencias WHERE empresa_rnc = ? ORDER BY id DESC",
         conn,
         params=(empresa_rnc,)
     )
     conn.close()
     return df
 
-def upsert_suplidor_frecuente(
-    empresa_rnc: str,
-    suplidor_rnc: str,
-    razon_social: str,
-    tipo_bs: str,
-    forma_pago: str,
-    pct_itbis: float,
-    tipo_isr: str,
-    pct_isr: float
-):
+def get_soporte_detalle(soporte_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT nombre_archivo, extension, mime_type, sha256_hash, texto_transcrito, contenido_blob, subido_en FROM soportes_evidencias WHERE id = ?",
+        (soporte_id,)
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+def autoguardar_historico(empresa_rnc: str, periodo: str, fase_origen: str, etiqueta: str, df: pd.DataFrame):
+    if df.empty:
+        return
+    df_clean = df.fillna("")
+    total_fact = pd.to_numeric(df_clean["Total_Monto_Facturado"], errors="coerce").fillna(0).sum()
+    total_itbis = pd.to_numeric(df_clean["ITBIS_Facturado"], errors="coerce").fillna(0).sum()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO historico_operaciones (
+            empresa_rnc, periodo, fase_origen, etiqueta,
+            total_registros, total_facturado, total_itbis, datos_json, guardado_en
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        empresa_rnc, periodo, fase_origen, etiqueta,
+        len(df_clean), float(total_fact), float(total_itbis),
+        df_clean.to_json(orient="records", force_ascii=False),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    conn.commit()
+    conn.close()
+
+def get_historico_empresa(empresa_rnc: str) -> pd.DataFrame:
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query(
+        "SELECT id, periodo, fase_origen, etiqueta, total_registros, total_facturado, total_itbis, datos_json, guardado_en FROM historico_operaciones WHERE empresa_rnc = ? ORDER BY id DESC",
+        conn,
+        params=(empresa_rnc,)
+    )
+    conn.close()
+    return df
+
+def update_historico_lote(lote_id: int, df: pd.DataFrame):
+    df_clean = df.fillna("")
+    total_fact = pd.to_numeric(df_clean["Total_Monto_Facturado"], errors="coerce").fillna(0).sum()
+    total_itbis = pd.to_numeric(df_clean["ITBIS_Facturado"], errors="coerce").fillna(0).sum()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        UPDATE historico_operaciones
+        SET total_registros = ?, total_facturado = ?, total_itbis = ?, datos_json = ?, guardado_en = ?
+        WHERE id = ?
+    """, (
+        len(df_clean), float(total_fact), float(total_itbis),
+        df_clean.to_json(orient="records", force_ascii=False),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        lote_id
+    ))
+    conn.commit()
+    conn.close()
+
+def delete_historico_lote(lote_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM historico_operaciones WHERE id = ?", (lote_id,))
+    conn.commit()
+    conn.close()
+
+def get_suplidores_empresa(empresa_rnc: str) -> pd.DataFrame:
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query(
+        "SELECT id, suplidor_rnc, razon_social, tipo_bienes_servicios, forma_pago, pct_retencion_itbis, tipo_retencion_isr, pct_retencion_isr FROM suplidores_frecuentes WHERE empresa_rnc = ? ORDER BY razon_social",
+        conn,
+        params=(empresa_rnc,)
+    )
+    conn.close()
+    return df
+
+def upsert_suplidor_frecuente(empresa_rnc: str, suplidor_rnc: str, razon_social: str, tipo_bs: str, forma_pago: str, pct_itbis: float, tipo_isr: str, pct_isr: float):
     rnc_clean = re.sub(r"\D", "", suplidor_rnc)
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -301,93 +458,31 @@ def upsert_suplidor_frecuente(
             pct_retencion_isr = excluded.pct_retencion_isr,
             actualizado_en = excluded.actualizado_en
     """, (
-        empresa_rnc,
-        rnc_clean,
-        razon_social.strip().upper(),
-        tipo_bs.strip()[:2],
-        forma_pago.strip()[:2],
-        float(pct_itbis),
-        tipo_isr.strip()[:2] if tipo_isr else "",
-        float(pct_isr),
+        empresa_rnc, rnc_clean, razon_social.strip().upper(),
+        tipo_bs.strip()[:2], forma_pago.strip()[:2],
+        float(pct_itbis), tipo_isr.strip()[:2] if tipo_isr else "", float(pct_isr),
         datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ))
     conn.commit()
     conn.close()
 
-def delete_suplidor_frecuente(suplidor_id: int):
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("DELETE FROM suplidores_frecuentes WHERE id = ?", (suplidor_id,))
-    conn.commit()
-    conn.close()
+# --- UTILIDADES DE TRANSCRIPCIÓN IA / OCR ESPECIALIZADO RD ---
+def renumerar_secuencias(df: pd.DataFrame, periodo: str) -> pd.DataFrame:
+    if df.empty:
+        return df
+    df_out = df.copy().reset_index(drop=True)
+    for idx in range(len(df_out)):
+        seq_num = idx + 1
+        df_out.at[idx, "Secuencia"] = seq_num
+        ref_actual = str(df_out.at[idx, "Referencia"]).strip()
+        if not ref_actual or ref_actual in ("None", "nan"):
+            df_out.at[idx, "Referencia"] = f"REF-{periodo}-{seq_num:04d}"
+    return df_out
 
-def save_historico_lote(empresa_rnc: str, periodo: str, tipo_registro: str, etiqueta: str, df: pd.DataFrame):
-    df_clean = df.fillna("")
-    total_fact = pd.to_numeric(df_clean["Total_Monto_Facturado"], errors="coerce").fillna(0).sum()
-    total_itbis = pd.to_numeric(df_clean["ITBIS_Facturado"], errors="coerce").fillna(0).sum()
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO historico_606 (
-            empresa_rnc, periodo, tipo_registro, etiqueta,
-            total_registros, total_facturado, total_itbis, datos_json, guardado_en
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        empresa_rnc,
-        periodo,
-        tipo_registro,
-        etiqueta,
-        len(df_clean),
-        float(total_fact),
-        float(total_itbis),
-        df_clean.to_json(orient="records", force_ascii=False),
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ))
-    conn.commit()
-    conn.close()
-
-def update_historico_lote(lote_id: int, etiqueta: str, df: pd.DataFrame):
-    df_clean = df.fillna("")
-    total_fact = pd.to_numeric(df_clean["Total_Monto_Facturado"], errors="coerce").fillna(0).sum()
-    total_itbis = pd.to_numeric(df_clean["ITBIS_Facturado"], errors="coerce").fillna(0).sum()
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("""
-        UPDATE historico_606
-        SET etiqueta = ?, total_registros = ?, total_facturado = ?, total_itbis = ?, datos_json = ?, guardado_en = ?
-        WHERE id = ?
-    """, (
-        etiqueta,
-        len(df_clean),
-        float(total_fact),
-        float(total_itbis),
-        df_clean.to_json(orient="records", force_ascii=False),
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        lote_id
-    ))
-    conn.commit()
-    conn.close()
-
-def delete_historico_lote(lote_id: int):
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("DELETE FROM historico_606 WHERE id = ?", (lote_id,))
-    conn.commit()
-    conn.close()
-
-def get_historico_empresa(empresa_rnc: str):
-    conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query(
-        "SELECT id, periodo, tipo_registro, etiqueta, total_registros, total_facturado, total_itbis, datos_json, guardado_en FROM historico_606 WHERE empresa_rnc = ? ORDER BY periodo DESC, id DESC",
-        conn,
-        params=(empresa_rnc,)
-    )
-    conn.close()
-    return df
-
-# --- UTILIDADES DE PARSEO Y OCR ESPECIALIZADO REPÚBLICA DOMINICANA ---
-def empty_row(origen="Manual"):
+def empty_row(seq: int = 1, ref: str = "", origen: str = "Captura Manual", soporte_id: int = 0):
     return {
+        "Secuencia": seq,
+        "Referencia": ref or f"REF-{datetime.now().strftime('%Y%m')}-{seq:04d}",
         "RNC_Cedula": "",
         "Nombre_Suplidor": "",
         "Tipo_Id": "1",
@@ -412,11 +507,12 @@ def empty_row(origen="Manual"):
         "Otros_Impuestos_Tasas": 0.0,
         "Monto_Propina_Legal": 0.0,
         "Forma_Pago": "02",
-        "Archivo_Origen": origen,
+        "Soporte_Archivo": origen,
+        "Soporte_ID": soporte_id,
     }
 
-def parse_amount_rd(raw_str: str) -> float:
-    if not raw_str:
+def parse_amount_rd(raw_str) -> float:
+    if raw_str is None:
         return 0.0
     clean = re.sub(r"[^\d.,]", "", str(raw_str).strip())
     if not clean:
@@ -445,18 +541,20 @@ def normalize_ncf_ocr(raw_ncf: str) -> str:
         return prefix + body
     return s
 
-def parse_text_to_606_rows(text: str, filename: str) -> list:
+def parse_text_to_606_rows(text: str, filename: str, start_seq: int, periodo: str, soporte_id: int) -> list:
     rows = []
-
-    # 1. Detectar si es un archivo TXT oficial DGII delimitado por |
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     pipe_lines = [ln for ln in lines if ln.count("|") >= 10]
+
+    # 1. TXT oficial DGII delimitado por tuberías
     if pipe_lines:
+        seq_cursor = start_seq
         for ln in pipe_lines:
             if ln.startswith("606|"):
                 continue
             parts = ln.split("|")
-            r = empty_row(filename)
+            ref_code = f"REF-{periodo}-{seq_cursor:04d}"
+            r = empty_row(seq_cursor, ref_code, filename, soporte_id)
             for idx, k in enumerate(COLS_OFICIALES_TXT):
                 if idx < len(parts):
                     val = parts[idx].strip()
@@ -469,18 +567,16 @@ def parse_text_to_606_rows(text: str, filename: str) -> list:
             if r["ITBIS_por_Adelantar"] == 0.0 and r["ITBIS_Facturado"] > 0:
                 r["ITBIS_por_Adelantar"] = max(0.0, round(r["ITBIS_Facturado"] - r["ITBIS_Retenido"], 2))
             rows.append(r)
+            seq_cursor += 1
         if rows:
             return rows
 
-    # 2. Extracción OCR especializada para facturas dominicanas (e-CF, NCF, ITBIS 18%, Propina 10%, ISC)
-    r = empty_row(filename)
+    # 2. Transcripción OCR/IA de comprobante fiscal RD
+    ref_code = f"REF-{periodo}-{start_seq:04d}"
+    r = empty_row(start_seq, ref_code, filename, soporte_id)
     text_upper = text.upper()
 
-    # A) RNC o Cédula del proveedor
-    rnc_labeled = re.search(
-        r"(?:R\.?\s*N\.?\s*C\.?|C[EÉ]DULA)\s*[:#\-]?\s*(\d[\d\-]{7,12}\d)",
-        text_upper
-    )
+    rnc_labeled = re.search(r"(?:R\.?\s*N\.?\s*C\.?|C[EÉ]DULA)\s*[:#\-]?\s*(\d[\d\-]{7,12}\d)", text_upper)
     if rnc_labeled:
         rnc_digits = re.sub(r"\D", "", rnc_labeled.group(1))
         if len(rnc_digits) in (9, 11):
@@ -492,9 +588,8 @@ def parse_text_to_606_rows(text: str, filename: str) -> list:
             r["RNC_Cedula"] = rnc_any[0]
             r["Tipo_Id"] = "1" if len(rnc_any[0]) == 9 else "2"
 
-    # B) NCF Electrónico (e-CF: E31..E45) y NCF Tradicional (B01..B15)
     ncf_pattern = re.compile(
-        r"(?:E[\-\s]?(?:3[1-4]|4[1345])[\-\s]?[\dOILSB]{10}|B[\-\s]?(?:0[1-4]|1[1345])[\-\s]?[\dOILSB]{8})"
+        r"(?:E[\-\s]?(?:3[1-4]|4[1-7])[\-\s]?[\dOILSB]{10}|B[\-\s]?(?:0[1-4]|1[1-7])[\-\s]?[\dOILSB]{8})"
     )
     ncf_found = ncf_pattern.findall(text_upper)
     if ncf_found:
@@ -502,7 +597,6 @@ def parse_text_to_606_rows(text: str, filename: str) -> list:
         if r["NCF"][:3] in ("E33", "E34", "B03", "B04") and len(ncf_found) > 1:
             r["NCF_Modificado"] = normalize_ncf_ocr(ncf_found[1])
 
-    # C) Fecha de Comprobante
     date_match = re.search(
         r"(?:FECHA(?:\s+EMISI[OÓ]N|\s+COMPROBANTE)?\s*[:\-]?\s*)?(20\d{2}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]20\d{2}|20\d{6})",
         text_upper
@@ -513,39 +607,20 @@ def parse_text_to_606_rows(text: str, filename: str) -> list:
             r["Fecha_Comprobante"] = raw_d if raw_d.startswith("20") else (raw_d[4:8] + raw_d[2:4] + raw_d[0:2])
             r["Fecha_Pago"] = r["Fecha_Comprobante"]
 
-    # D) Impuestos y cargos específicos RD
-    itbis_match = re.search(
-        r"(?:TOTAL\s+)?I\.?\s*T\.?\s*B\.?\s*I\.?\s*S\.?(?:\s*\(?18\s*%?\)?)?\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
-        text_upper
-    )
+    itbis_match = re.search(r"(?:TOTAL\s+)?I\.?\s*T\.?\s*B\.?\s*I\.?\s*S\.?(?:\s*\(?18\s*%?\)?)?\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)", text_upper)
     itbis_val = parse_amount_rd(itbis_match.group(1)) if itbis_match else 0.0
 
-    propina_match = re.search(
-        r"(?:PROPINA(?:\s+LEGAL)?(?:\s*\(?10\s*%?\)?)?|10%\s*PROPINA|LEY\s*54[\-\s]?32)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
-        text_upper
-    )
+    propina_match = re.search(r"(?:PROPINA(?:\s+LEGAL)?(?:\s*\(?10\s*%?\)?)?|10%\s*PROPINA|LEY\s*54[\-\s]?32)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)", text_upper)
     propina_val = parse_amount_rd(propina_match.group(1)) if propina_match else 0.0
 
-    isc_match = re.search(
-        r"(?:I\.?\s*S\.?\s*C\.?|IMP(?:UESTO)?\.?\s*SELECTIVO(?:\s+AL\s+CONSUMO)?)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
-        text_upper
-    )
+    isc_match = re.search(r"(?:I\.?\s*S\.?\s*C\.?|IMP(?:UESTO)?\.?\s*SELECTIVO(?:\s+AL\s+CONSUMO)?)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)", text_upper)
     isc_val = parse_amount_rd(isc_match.group(1)) if isc_match else 0.0
 
-    otros_imp_match = re.search(
-        r"(?:OTROS\s+IMP(?:UESTOS)?|C\.?\s*D\.?\s*T\.?\s*(?:2%)?|CONTRIBUCI[OÓ]N\s+ESPECIAL)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
-        text_upper
-    )
+    otros_imp_match = re.search(r"(?:OTROS\s+IMP(?:UESTOS)?|C\.?\s*D\.?\s*T\.?\s*(?:2%)?)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)", text_upper)
     otros_imp_val = parse_amount_rd(otros_imp_match.group(1)) if otros_imp_match else 0.0
 
-    subtotal_match = re.search(
-        r"(?:SUB[\-\s]?TOTAL|MONTO\s+GRAVADO|BASE\s+IMPONIBLE|IMPORTE\s+NETO)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
-        text_upper
-    )
-    total_match = re.search(
-        r"(?:TOTAL\s+(?:GENERAL|A\s+PAGAR|FACTURADO|NETO|RD\$)|MONTO\s+TOTAL)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)",
-        text_upper
-    )
+    subtotal_match = re.search(r"(?:SUB[\-\s]?TOTAL|MONTO\s+GRAVADO|BASE\s+IMPONIBLE|IMPORTE\s+NETO)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)", text_upper)
+    total_match = re.search(r"(?:TOTAL\s+(?:GENERAL|A\s+PAGAR|FACTURADO|NETO|RD\$)|MONTO\s+TOTAL)\s*[:\-]?\s*(?:RD\$|\$)?\s*([\d.,]+)", text_upper)
 
     subtotal_val = parse_amount_rd(subtotal_match.group(1)) if subtotal_match else 0.0
     total_general_val = parse_amount_rd(total_match.group(1)) if total_match else 0.0
@@ -572,13 +647,7 @@ def parse_text_to_606_rows(text: str, filename: str) -> list:
         if total_general_val > base_facturada and abs((total_general_val - base_facturada) - round(base_facturada * 0.18, 2)) <= 2.0:
             itbis_val = round(total_general_val - base_facturada, 2)
 
-    if propina_val > 0 or re.search(r"RESTAURANTE|COMEDOR|HOTEL|ALMUERZO|CENA", text_upper):
-        r["Tipo_Bienes_Servicios"] = "02"
-        r["Monto_Facturado_Servicios"] = base_facturada
-    elif isc_val > 0 or re.search(r"CLARO|ALTICE|VIVA|TELECOM|SEGURO|ARS|AFP", text_upper):
-        r["Tipo_Bienes_Servicios"] = "11" if re.search(r"SEGURO|P[OÓ]LIZA", text_upper) else "02"
-        r["Monto_Facturado_Servicios"] = base_facturada
-    elif re.search(r"FERRETER[IÍ]A|SUPERMERCADO|MATERIALES|SUMINISTROS|COMPRA", text_upper):
+    if re.search(r"FERRETER[IÍ]A|SUPERMERCADO|MATERIALES|SUMINISTROS|COMPRA", text_upper):
         r["Monto_Facturado_Bienes"] = base_facturada
         r["Monto_Facturado_Servicios"] = 0.0
     else:
@@ -602,14 +671,8 @@ def autocompletar_con_suplidores(df: pd.DataFrame, empresa_rnc: str) -> pd.DataF
     if df_sup.empty:
         return df
 
-    mapa_sup = {
-        re.sub(r"\D", "", str(row["suplidor_rnc"])): row
-        for _, row in df_sup.iterrows()
-    }
-
+    mapa_sup = {re.sub(r"\D", "", str(row["suplidor_rnc"])): row for _, row in df_sup.iterrows()}
     df_out = df.copy()
-    if "Nombre_Suplidor" not in df_out.columns:
-        df_out.insert(1, "Nombre_Suplidor", "")
 
     for idx, row in df_out.iterrows():
         rnc_fila = re.sub(r"\D", "", str(row.get("RNC_Cedula", "")))
@@ -637,17 +700,25 @@ def autocompletar_con_suplidores(df: pd.DataFrame, empresa_rnc: str) -> pd.DataF
 
     return df_out
 
-def process_uploaded_files(uploaded_files, empresa_rnc: str) -> pd.DataFrame:
+def transcribir_lote_evidencias(uploaded_files, empresa_rnc: str, periodo: str, start_seq: int) -> pd.DataFrame:
     all_rows = []
+    seq_actual = start_seq
+
     for f in uploaded_files:
         fname = f.name
         ext = os.path.splitext(fname)[1].lower()
         raw_bytes = f.read()
+        ref_lote = f"REF-{periodo}-{seq_actual:04d}"
+        extracted_text = ""
 
         if ext in [".xlsx", ".xls"]:
             df_in = pd.read_excel(io.BytesIO(raw_bytes))
+            extracted_text = df_in.to_string(index=False)
+            soporte_id = guardar_soporte_evidencia(empresa_rnc, periodo, ref_lote, fname, raw_bytes, extracted_text)
+
             for _, row_in in df_in.iterrows():
-                r = empty_row(fname)
+                ref_row = f"REF-{periodo}-{seq_actual:04d}"
+                r = empty_row(seq_actual, ref_row, fname, soporte_id)
                 for col in df_in.columns:
                     c_norm = str(col).strip().lower()
                     val = row_in[col]
@@ -683,62 +754,73 @@ def process_uploaded_files(uploaded_files, empresa_rnc: str) -> pd.DataFrame:
                         r["Impuesto_Selectivo_Consumo"] = parse_amount_rd(val)
                     elif "tipo" in c_norm and ("bien" in c_norm or "gasto" in c_norm):
                         r["Tipo_Bienes_Servicios"] = str(val).strip().zfill(2)[:2]
+
                 if r["Total_Monto_Facturado"] == 0.0:
                     r["Total_Monto_Facturado"] = round(r["Monto_Facturado_Servicios"] + r["Monto_Facturado_Bienes"], 2)
                 if r["Monto_Facturado_Servicios"] == 0.0 and r["Monto_Facturado_Bienes"] == 0.0 and r["Total_Monto_Facturado"] > 0:
                     r["Monto_Facturado_Servicios"] = r["Total_Monto_Facturado"]
                 all_rows.append(r)
+                seq_actual += 1
 
-        elif ext in [".csv", ".txt"]:
-            text_plain = raw_bytes.decode("utf-8", errors="ignore")
-            all_rows.extend(parse_text_to_606_rows(text_plain, fname))
+        else:
+            if ext in [".csv", ".txt"]:
+                encoding_det = "utf-8"
+                if chardet is not None:
+                    det = chardet.detect(raw_bytes)
+                    if det and det.get("encoding"):
+                        encoding_det = det["encoding"]
+                extracted_text = raw_bytes.decode(encoding_det, errors="ignore")
+            elif ext == ".pdf":
+                if pdfplumber is not None:
+                    try:
+                        with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf_doc:
+                            for page in pdf_doc.pages:
+                                extracted_text += (page.extract_text() or "") + "\n"
+                    except Exception:
+                        extracted_text = ""
+                if not extracted_text.strip() and PdfReader is not None:
+                    reader = PdfReader(io.BytesIO(raw_bytes))
+                    for page in reader.pages:
+                        extracted_text += (page.extract_text() or "") + "\n"
+            elif ext in [".docx", ".doc"]:
+                if docx is not None and ext == ".docx":
+                    document = docx.Document(io.BytesIO(raw_bytes))
+                    extracted_text = "\n".join([p.text for p in document.paragraphs])
+                    for table in document.tables:
+                        for trow in table.rows:
+                            extracted_text += "\n" + " | ".join([c.text.strip() for c in trow.cells])
+                else:
+                    extracted_text = raw_bytes.decode("utf-8", errors="ignore")
+            elif ext in [".jpg", ".jpeg", ".png", ".webp"]:
+                engine = get_ocr_engine()
+                if engine is not None and Image is not None:
+                    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                    result, _ = engine(img)
+                    if result:
+                        extracted_text = "\n".join([line[1] for line in result])
 
-        elif ext == ".pdf":
-            extracted_text = ""
-            if PdfReader is not None:
-                reader = PdfReader(io.BytesIO(raw_bytes))
-                for page in reader.pages:
-                    extracted_text += (page.extract_text() or "") + "\n"
-            all_rows.extend(parse_text_to_606_rows(extracted_text, fname))
-
-        elif ext in [".docx", ".doc"]:
-            extracted_text = ""
-            if docx is not None and ext == ".docx":
-                document = docx.Document(io.BytesIO(raw_bytes))
-                extracted_text = "\n".join([p.text for p in document.paragraphs])
-                for table in document.tables:
-                    for trow in table.rows:
-                        extracted_text += "\n" + " | ".join([c.text.strip() for c in trow.cells])
-            else:
-                extracted_text = raw_bytes.decode("utf-8", errors="ignore")
-            all_rows.extend(parse_text_to_606_rows(extracted_text, fname))
-
-        elif ext in [".jpg", ".jpeg", ".png", ".webp"]:
-            extracted_text = ""
-            if ocr_engine is not None and Image is not None:
-                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                result, _ = ocr_engine(img)
-                if result:
-                    extracted_text = "\n".join([line[1] for line in result])
-            all_rows.extend(parse_text_to_606_rows(extracted_text, fname))
+            soporte_id = guardar_soporte_evidencia(empresa_rnc, periodo, ref_lote, fname, raw_bytes, extracted_text)
+            nuevas = parse_text_to_606_rows(extracted_text, fname, seq_actual, periodo, soporte_id)
+            all_rows.extend(nuevas)
+            seq_actual += len(nuevas)
 
     if not all_rows:
-        return pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
+        return pd.DataFrame(columns=COLUMNAS_TRABAJO)
 
-    df_result = pd.DataFrame(all_rows, columns=COLUMNAS_MATRIZ_606)
-    return autocompletar_con_suplidores(df_result, empresa_rnc)
+    df_res = pd.DataFrame(all_rows, columns=COLUMNAS_TRABAJO)
+    return autocompletar_con_suplidores(df_res, empresa_rnc)
 
-# --- VALIDADOR TRIBUTARIO DGII (ESTRUCTURA + RETENCIONES ITBIS 30%/100% E ISR 2%/10%) ---
+# --- VALIDADOR TRIBUTARIO Y REPORTE DE ERRORES EN LÍNEA ---
 def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
     incidencias = []
     if df.empty:
-        return pd.DataFrame(columns=["Fila", "Archivo_Origen", "Campo", "Severidad", "Detalle_Error"])
+        return pd.DataFrame(columns=["Secuencia", "Referencia", "Soporte", "Campo", "Severidad", "Detalle_Error"])
 
     tolerancia = 1.50
-
     for idx, row in df.iterrows():
-        fila_num = idx + 1
-        origen = str(row.get("Archivo_Origen", ""))
+        seq = row.get("Secuencia", idx + 1)
+        ref = str(row.get("Referencia", ""))
+        soporte = str(row.get("Soporte_Archivo", ""))
         rnc = re.sub(r"\D", "", str(row.get("RNC_Cedula", "")))
         tipo_id = str(row.get("Tipo_Id", "")).strip()
         tipo_bs = str(row.get("Tipo_Bienes_Servicios", "")).strip()
@@ -752,144 +834,79 @@ def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
         tipo_isr = str(row.get("Tipo_Retencion_ISR", "")).strip().zfill(2) if str(row.get("Tipo_Retencion_ISR", "")).strip() else ""
         monto_isr = pd.to_numeric(row.get("Monto_Retencion_Renta", 0), errors="coerce") or 0.0
 
-        # 1. Estructura DGII
         if len(rnc) not in (9, 11):
             incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "RNC_Cedula",
-                "Severidad": "CRÍTICO",
+                "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                "Campo": "RNC_Cedula", "Severidad": "CRÍTICO",
                 "Detalle_Error": f"RNC/Cédula '{rnc}' inválido (debe tener 9 u 11 dígitos)."
             })
 
-        if not re.match(r"^(B01|B02|B03|B04|B11|B13|B14|B15|E31|E32|E33|E34|E41|E43|E44|E45)\d{8,10}$", ncf):
+        if not re.match(r"^(B01|B02|B03|B04|B11|B13|B14|B15|B16|B17|E31|E32|E33|E34|E41|E43|E44|E45|E46|E47)\d{8,10}$", ncf):
             incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "NCF",
-                "Severidad": "CRÍTICO",
-                "Detalle_Error": f"NCF '{ncf}' no cumple estructura válida DGII (ej. B0100000001 o E310000000001)."
+                "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                "Campo": "NCF", "Severidad": "CRÍTICO",
+                "Detalle_Error": f"NCF '{ncf}' no cumple estructura DGII (ej. B0100000001 o E310000000001)."
             })
 
         if len(fecha) != 8 or not fecha.startswith("20"):
             incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "Fecha_Comprobante",
-                "Severidad": "CRÍTICO",
+                "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                "Campo": "Fecha_Comprobante", "Severidad": "CRÍTICO",
                 "Detalle_Error": f"Fecha '{fecha}' inválida (debe ser AAAAMMDD)."
             })
 
         if tipo_bs not in TIPOS_BIENES_SERVICIOS_606:
             incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "Tipo_Bienes_Servicios",
-                "Severidad": "ALERTA",
-                "Detalle_Error": f"Código '{tipo_bs}' fuera de catálogo DGII (01 al 11)."
+                "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                "Campo": "Tipo_Bienes_Servicios", "Severidad": "ALERTA",
+                "Detalle_Error": f"Código '{tipo_bs}' fuera de catálogo DGII (01–11)."
             })
 
         if total <= 0:
             incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "Total_Monto_Facturado",
-                "Severidad": "CRÍTICO",
-                "Detalle_Error": "El monto facturado es 0.00; requiere revisión o captura manual."
+                "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                "Campo": "Total_Monto_Facturado", "Severidad": "CRÍTICO",
+                "Detalle_Error": "Monto facturado en 0.00; requiere captura o edición."
             })
 
-        if itbis > round(total * 0.185, 2) and total > 0:
-            incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "ITBIS_Facturado",
-                "Severidad": "ALERTA",
-                "Detalle_Error": f"ITBIS ({itbis:,.2f}) supera el 18% del monto facturado ({total:,.2f})."
-            })
-
-        # 2. Retención ITBIS (30% Servicios Profesionales Jurídicos / 100% Personas Físicas o B11/E41)
-        es_persona_fisica = (len(rnc) == 11 or tipo_id == "2")
-        es_compra_informal = ncf.startswith(("B11", "E41"))
+        es_pf = (len(rnc) == 11 or tipo_id == "2")
+        es_informal = ncf.startswith(("B11", "E41"))
 
         if itbis > 0:
-            if es_persona_fisica or es_compra_informal:
+            if es_pf or es_informal:
                 esperado_100 = round(itbis, 2)
                 if abs(itbis_ret - esperado_100) > tolerancia:
                     incidencias.append({
-                        "Fila": fila_num,
-                        "Archivo_Origen": origen,
-                        "Campo": "ITBIS_Retenido",
-                        "Severidad": "CRÍTICO",
-                        "Detalle_Error": f"Persona Física o NCF {ncf[:3]} exige retención del 100% ITBIS (Esperado: RD$ {esperado_100:,.2f} | Actual: RD$ {itbis_ret:,.2f})."
+                        "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                        "Campo": "ITBIS_Retenido", "Severidad": "CRÍTICO",
+                        "Detalle_Error": f"Persona Física o NCF {ncf[:3]} requiere 100% retención ITBIS (Esperado: RD$ {esperado_100:,.2f})."
                     })
             elif monto_serv > 0 and itbis_ret > 0:
                 esperado_30 = round(itbis * 0.30, 2)
                 if abs(itbis_ret - esperado_30) > tolerancia and abs(itbis_ret - itbis) > tolerancia:
                     incidencias.append({
-                        "Fila": fila_num,
-                        "Archivo_Origen": origen,
-                        "Campo": "ITBIS_Retenido",
-                        "Severidad": "ALERTA",
-                        "Detalle_Error": f"Retención ITBIS en servicio jurídico no coincide con 30% Norma 02-05 (Esperado: RD$ {esperado_30:,.2f} | Actual: RD$ {itbis_ret:,.2f})."
+                        "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                        "Campo": "ITBIS_Retenido", "Severidad": "ALERTA",
+                        "Detalle_Error": f"Retención ITBIS servicio jurídico no coincide con 30% Norma 02-05 (Esperado: RD$ {esperado_30:,.2f})."
                     })
-            elif monto_serv > 0 and tipo_bs in ("02", "03") and itbis_ret == 0:
-                incidencias.append({
-                    "Fila": fila_num,
-                    "Archivo_Origen": origen,
-                    "Campo": "ITBIS_Retenido",
-                    "Severidad": "ALERTA",
-                    "Detalle_Error": f"Servicio con ITBIS (RD$ {itbis:,.2f}) sin retención. Si es servicio profesional/alquiler, aplica 30% (RD$ {round(itbis * 0.30, 2):,.2f})."
-                })
-
-        # 3. Retención ISR (2% y 10%)
-        if monto_isr > 0 and not tipo_isr:
-            incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "Tipo_Retencion_ISR",
-                "Severidad": "CRÍTICO",
-                "Detalle_Error": f"Existe retención ISR (RD$ {monto_isr:,.2f}) sin código Tipo_Retencion_ISR (01–08)."
-            })
-
-        if tipo_isr and tipo_isr not in TIPOS_RETENCION_ISR_606:
-            incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "Tipo_Retencion_ISR",
-                "Severidad": "CRÍTICO",
-                "Detalle_Error": f"Código Tipo_Retencion_ISR '{tipo_isr}' inválido (debe ser 01 al 08)."
-            })
 
         if tipo_isr in ("01", "02") and total > 0:
             esperado_isr_10 = round(total * 0.10, 2)
             if abs(monto_isr - esperado_isr_10) > tolerancia:
                 incidencias.append({
-                    "Fila": fila_num,
-                    "Archivo_Origen": origen,
-                    "Campo": "Monto_Retencion_Renta",
-                    "Severidad": "CRÍTICO",
-                    "Detalle_Error": f"Retención ISR código {tipo_isr} exige 10% (Esperado: RD$ {esperado_isr_10:,.2f} | Actual: RD$ {monto_isr:,.2f})."
+                    "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                    "Campo": "Monto_Retencion_Renta", "Severidad": "CRÍTICO",
+                    "Detalle_Error": f"ISR código {tipo_isr} exige 10% (Esperado: RD$ {esperado_isr_10:,.2f})."
                 })
 
         if tipo_isr in ("03", "04") and total > 0:
             esperado_isr_2 = round(total * 0.02, 2)
             if abs(monto_isr - esperado_isr_2) > tolerancia:
                 incidencias.append({
-                    "Fila": fila_num,
-                    "Archivo_Origen": origen,
-                    "Campo": "Monto_Retencion_Renta",
-                    "Severidad": "CRÍTICO",
-                    "Detalle_Error": f"Retención ISR código {tipo_isr} exige 2% (Esperado: RD$ {esperado_isr_2:,.2f} | Actual: RD$ {monto_isr:,.2f})."
+                    "Secuencia": seq, "Referencia": ref, "Soporte": soporte,
+                    "Campo": "Monto_Retencion_Renta", "Severidad": "CRÍTICO",
+                    "Detalle_Error": f"ISR código {tipo_isr} exige 2% (Esperado: RD$ {esperado_isr_2:,.2f})."
                 })
-
-        if es_persona_fisica and (monto_serv > 0 or tipo_bs in ("02", "03")) and monto_isr == 0 and total > 0:
-            incidencias.append({
-                "Fila": fila_num,
-                "Archivo_Origen": origen,
-                "Campo": "Monto_Retencion_Renta",
-                "Severidad": "ALERTA",
-                "Detalle_Error": f"Persona Física ({rnc}) en servicio/alquiler sin retención ISR (10% = RD$ {round(total * 0.10, 2):,.2f} o 2% = RD$ {round(total * 0.02, 2):,.2f})."
-            })
 
     return pd.DataFrame(incidencias)
 
@@ -927,7 +944,7 @@ def aplicar_retenciones_automaticas(df: pd.DataFrame, tasa_isr_pf: float = 0.10,
 
     return df_out
 
-# --- GENERACIÓN DE TXT OFICIAL DGII (23 COLUMNAS) Y MATRIZ EXCEL (.XLSX) ---
+# --- GENERACIÓN DE ARCHIVOS FINALES: TXT DGII, EXCEL, WORD (.DOCX) Y PDF ---
 def generar_txt_dgii_606(empresa_rnc: str, periodo: str, df: pd.DataFrame) -> str:
     rnc_clean = re.sub(r"\D", "", empresa_rnc)
     periodo_clean = re.sub(r"\D", "", periodo)[:6]
@@ -947,7 +964,7 @@ def generar_txt_dgii_606(empresa_rnc: str, periodo: str, df: pd.DataFrame) -> st
         lines.append("|".join(vals))
     return "\n".join(lines)
 
-def generar_excel_matriz_606(empresa_rnc: str, razon_social: str, periodo: str, df: pd.DataFrame, df_incidencias: pd.DataFrame) -> bytes:
+def generar_excel_final_606(empresa_rnc: str, razon_social: str, periodo: str, df: pd.DataFrame, df_incidencias: pd.DataFrame) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_export = df.copy()
@@ -957,597 +974,614 @@ def generar_excel_matriz_606(empresa_rnc: str, razon_social: str, periodo: str, 
         df_export.to_excel(writer, sheet_name="Matriz_DGII_606", index=False)
 
         df_calc = df.copy()
-        df_calc["Total_Monto_Facturado"] = pd.to_numeric(df_calc["Total_Monto_Facturado"], errors="coerce").fillna(0.0)
-        df_calc["ITBIS_Facturado"] = pd.to_numeric(df_calc["ITBIS_Facturado"], errors="coerce").fillna(0.0)
-        df_calc["ITBIS_Retenido"] = pd.to_numeric(df_calc["ITBIS_Retenido"], errors="coerce").fillna(0.0)
-        df_calc["Monto_Retencion_Renta"] = pd.to_numeric(df_calc["Monto_Retencion_Renta"], errors="coerce").fillna(0.0)
-        df_calc["Concepto_DGII"] = df_calc["Tipo_Bienes_Servicios"].astype(str).map(TIPOS_BIENES_SERVICIOS_606).fillna("Sin Clasificar")
-
-        resumen_gastos = (
-            df_calc.groupby("Concepto_DGII", as_index=False)[
-                ["Total_Monto_Facturado", "ITBIS_Facturado", "ITBIS_Retenido", "Monto_Retencion_Renta"]
-            ]
-            .sum()
-        )
-        resumen_gastos.to_excel(writer, sheet_name="Resumen_Gastos_Retenciones", index=False)
+        for col_n in ["Total_Monto_Facturado", "ITBIS_Facturado", "ITBIS_Retenido", "Monto_Retencion_Renta", "Monto_Propina_Legal", "Impuesto_Selectivo_Consumo"]:
+            df_calc[col_n] = pd.to_numeric(df_calc[col_n], errors="coerce").fillna(0.0)
+        df_calc["Concepto_DGII"] = df_calc["Tipo_Bienes_Servicios"].astype(str).map(TIPOS_BIENES_SERVICIOS_606).fillna("02 - Gastos por Trabajos, Suministros y Servicios")
+        resumen = df_calc.groupby("Concepto_DGII", as_index=False)[
+            ["Total_Monto_Facturado", "ITBIS_Facturado", "ITBIS_Retenido", "Monto_Retencion_Renta", "Monto_Propina_Legal", "Impuesto_Selectivo_Consumo"]
+        ].sum()
+        resumen.to_excel(writer, sheet_name="Resumen_Gastos_DGII", index=False)
 
         if df_incidencias.empty:
-            pd.DataFrame([{"Estado": "SIN INCIDENCIAS - LISTO PARA ENVÍO DGII"}]).to_excel(writer, sheet_name="Reporte_Incidencias", index=False)
+            pd.DataFrame([{"Estado": "VALIDADO 100% - SIN INCIDENCIAS PARA ENVÍO DGII"}]).to_excel(writer, sheet_name="Auditoria_Incidencias", index=False)
         else:
-            df_incidencias.to_excel(writer, sheet_name="Reporte_Incidencias", index=False)
+            df_incidencias.to_excel(writer, sheet_name="Auditoria_Incidencias", index=False)
 
     return output.getvalue()
 
+def generar_word_reporte_606(empresa_rnc: str, razon_social: str, periodo: str, df: pd.DataFrame) -> bytes:
+    if docx is None:
+        return b""
+    document = docx.Document()
+    style = document.styles["Normal"]
+    style.font.name = "Times New Roman"
+    style.font.size = Pt(12)
+
+    p_title = document.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run_t = p_title.add_run(f"REPORTE DE COMPRAS DE BIENES Y SERVICIOS (FORMATO 606 DGII)\n{razon_social}\nRNC: {empresa_rnc} | Período Fiscal: {periodo}")
+    run_t.bold = True
+
+    total_fact = pd.to_numeric(df["Total_Monto_Facturado"], errors="coerce").fillna(0.0).sum()
+    total_itbis = pd.to_numeric(df["ITBIS_Facturado"], errors="coerce").fillna(0.0).sum()
+    total_ret_itbis = pd.to_numeric(df["ITBIS_Retenido"], errors="coerce").fillna(0.0).sum()
+    total_ret_isr = pd.to_numeric(df["Monto_Retencion_Renta"], errors="coerce").fillna(0.0).sum()
+
+    p_res = document.add_paragraph()
+    p_res.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    p_res.add_run(
+        f"Total de comprobantes procesados: {len(df)}. "
+        f"Monto Total Facturado: RD$ {total_fact:,.2f} | "
+        f"ITBIS Facturado: RD$ {total_itbis:,.2f} | "
+        f"ITBIS Retenido: RD$ {total_ret_itbis:,.2f} | "
+        f"ISR Retenido: RD$ {total_ret_isr:,.2f}."
+    )
+
+    cols_doc = ["Secuencia", "Referencia", "RNC_Cedula", "NCF", "Fecha_Comprobante", "Total_Monto_Facturado", "ITBIS_Facturado"]
+    table = document.add_table(rows=1, cols=len(cols_doc))
+    table.style = "Table Grid"
+    hdr_cells = table.rows[0].cells
+    for i, c_name in enumerate(cols_doc):
+        hdr_cells[i].text = c_name
+
+    for _, row in df.iterrows():
+        row_cells = table.add_row().cells
+        for i, c_name in enumerate(cols_doc):
+            val = row.get(c_name, "")
+            if c_name in ("Total_Monto_Facturado", "ITBIS_Facturado"):
+                num = pd.to_numeric(val, errors="coerce") or 0.0
+                row_cells[i].text = f"{num:,.2f}"
+            else:
+                row_cells[i].text = str(val)
+
+    buf = io.BytesIO()
+    document.save(buf)
+    return buf.getvalue()
+
+def generar_pdf_reporte_606(empresa_rnc: str, razon_social: str, periodo: str, df: pd.DataFrame) -> bytes:
+    if not reportlab_ok:
+        return b""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24)
+    styles = getSampleStyleSheet()
+    elements = []
+
+    elements.append(Paragraph(f"<b>REPORTE OFICIAL FORMATO 606 (DGII) — {razon_social}</b>", styles["Title"]))
+    elements.append(Paragraph(f"RNC: {empresa_rnc} | Período: {periodo} | Emitido: {datetime.now().strftime('%Y-%m-%d %H:%M')}", styles["Normal"]))
+    elements.append(Spacer(1, 10))
+
+    cols_pdf = ["Secuencia", "Referencia", "RNC_Cedula", "NCF", "Fecha_Comprobante", "Total_Monto_Facturado", "ITBIS_Facturado", "ITBIS_Retenido", "Monto_Retencion_Renta"]
+    data_table = [["Seq", "Referencia", "RNC/Cédula", "NCF", "Fecha", "Monto Fact.", "ITBIS Fact.", "ITBIS Ret.", "ISR Ret."]]
+
+    for _, row in df.iterrows():
+        fila_pdf = []
+        for c in cols_pdf:
+            v = row.get(c, "")
+            if c in ("Total_Monto_Facturado", "ITBIS_Facturado", "ITBIS_Retenido", "Monto_Retencion_Renta"):
+                num = pd.to_numeric(v, errors="coerce") or 0.0
+                fila_pdf.append(f"{num:,.2f}")
+            else:
+                fila_pdf.append(str(v))
+        data_table.append(fila_pdf)
+
+    t = Table(data_table, repeatRows=1)
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F2937")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9FAFB")]),
+    ]))
+    elements.append(t)
+    doc.build(elements)
+    return buf.getvalue()
+
 # ==============================================================================
-# PANTALLA DE ACCESO MASTER
-# ==============================================================================
-if not st.session_state.authenticated:
-    st.title("BASA Enterprise - Sistema Multiempresa Formato 606 DGII")
-    st.subheader("Acceso Restringido - Usuario Master")
-
-    tab_login, tab_change, tab_recover = st.tabs([
-        "Iniciar Sesión",
-        "Cambiar Clave",
-        "¿Olvidaste tu Clave?"
-    ])
-
-    with tab_login:
-        with st.form("login_form"):
-            user_input = st.text_input("Usuario Master", placeholder="Ingrese su usuario")
-            pass_input = st.text_input("Contraseña", type="password", placeholder="Ingrese su clave")
-            submitted = st.form_submit_button("Entrar al Sistema")
-
-            if submitted:
-                if (
-                    user_input.strip() == st.session_state.active_username
-                    and hash_text(pass_input) == st.session_state.active_password_hash
-                ):
-                    st.session_state.authenticated = True
-                    st.rerun()
-                else:
-                    st.error("Usuario o contraseña incorrectos.")
-
-        if "master_auth" not in st.secrets:
-            st.info("Modo respaldo activo — Usuario: `master` | Clave: `BASA2026` | Código recuperación: `BASA-RECUPERAR-606`. Configura `[master_auth]` en Streamlit Secrets para hacerlo permanente.")
-
-    with tab_change:
-        with st.form("change_pass_form"):
-            curr_user = st.text_input("Usuario actual")
-            curr_pass = st.text_input("Clave actual", type="password")
-            new_user = st.text_input("Nuevo nombre de usuario (opcional)", value=st.session_state.active_username)
-            new_pass = st.text_input("Nueva clave", type="password")
-            confirm_pass = st.text_input("Confirmar nueva clave", type="password")
-            new_recovery = st.text_input("Nuevo código maestro de recuperación (opcional)", type="password")
-            btn_change = st.form_submit_button("Guardar Cambios en Sesión")
-
-            if btn_change:
-                if curr_user.strip() != st.session_state.active_username or hash_text(curr_pass) != st.session_state.active_password_hash:
-                    st.error("El usuario o la clave actual no son válidos.")
-                elif len(new_pass) < 4 or new_pass != confirm_pass:
-                    st.error("Verifica que la nueva clave tenga al menos 4 caracteres y coincida.")
-                else:
-                    st.session_state.active_username = new_user.strip() or st.session_state.active_username
-                    st.session_state.active_password_hash = hash_text(new_pass)
-                    if new_recovery.strip():
-                        st.session_state.active_recovery_hash = hash_text(new_recovery)
-                    st.success("Clave actualizada en esta sesión. Actualiza también `[master_auth]` en Settings > Secrets para permanencia total.")
-
-    with tab_recover:
-        with st.form("recover_form"):
-            rec_code = st.text_input("Código Maestro de Recuperación", type="password")
-            reset_pass = st.text_input("Nueva clave", type="password")
-            reset_confirm = st.text_input("Confirmar nueva clave", type="password")
-            btn_recover = st.form_submit_button("Restablecer Acceso")
-
-            if btn_recover:
-                if hash_text(rec_code) != st.session_state.active_recovery_hash:
-                    st.error("Código maestro de recuperación inválido.")
-                elif len(reset_pass) < 4 or reset_pass != reset_confirm:
-                    st.error("Verifica que la nueva clave tenga al menos 4 caracteres y coincida.")
-                else:
-                    st.session_state.active_password_hash = hash_text(reset_pass)
-                    st.success("Clave restablecida. Inicia sesión en la primera pestaña.")
-
-    st.stop()
-
-# ==============================================================================
-# PANEL LATERAL: MULTIEMPRESA + PERÍODO FISCAL + AUTOGUÍA
+# BARRA LATERAL: REGISTRO DE EMPRESA + SELECTOR + ASISTENTE IA / AUTOGUÍA
 # ==============================================================================
 with st.sidebar:
-    st.markdown(f"**Usuario Master:** `{st.session_state.active_username}`")
-    if st.button("Cerrar Sesión", use_container_width=True):
-        st.session_state.authenticated = False
-        st.rerun()
+    st.subheader("Registro y Selección de Empresa")
 
-    st.divider()
-    st.subheader("1. Selector Multiempresa")
-    df_empresas = get_empresas()
-    opciones_emp = {
-        f"{row['rnc']} - {row['razon_social']}": (row["rnc"], row["razon_social"])
-        for _, row in df_empresas.iterrows()
-    }
-    emp_seleccionada_label = st.selectbox("Empresa activa (Caso):", list(opciones_emp.keys()))
-    empresa_rnc_activa, empresa_nombre_activa = opciones_emp[emp_seleccionada_label]
-
-    periodo_activo = st.text_input("Período Fiscal (AAAAMM):", value=datetime.now().strftime("%Y%m"), max_chars=6)
-
-    with st.expander("Registrar / Editar Empresa", expanded=False):
-        with st.form("form_nueva_empresa"):
-            n_rnc = st.text_input("RNC de la Empresa (9 dígitos)")
-            n_razon = st.text_input("Razón Social")
-            n_act = st.text_input("Actividad Económica")
-            if st.form_submit_button("Guardar Empresa"):
-                if len(re.sub(r"\D", "", n_rnc)) in (9, 11) and n_razon.strip():
-                    add_empresa(n_rnc, n_razon, n_act)
-                    st.success("Empresa registrada.")
+    with st.expander("Registrar Nueva Empresa (Nombre y RNC)", expanded=True):
+        with st.form("form_registro_empresa_abierto"):
+            reg_nombre = st.text_input("Nombre / Razón Social de la Empresa:")
+            reg_rnc = st.text_input("RNC de la Empresa (9 u 11 dígitos):")
+            reg_usuario = st.text_input("Nombre del Usuario / Contador:")
+            reg_act = st.text_input("Actividad Económica (opcional):")
+            if st.form_submit_button("Registrar y Activar Empresa", type="primary", use_container_width=True):
+                rnc_digits = re.sub(r"\D", "", reg_rnc)
+                if len(rnc_digits) in (9, 11) and reg_nombre.strip():
+                    registrar_o_actualizar_empresa(rnc_digits, reg_nombre, reg_usuario, reg_act)
+                    st.session_state.empresa_rnc_forzada = rnc_digits
+                    st.success(f"Empresa '{reg_nombre.upper()}' registrada.")
                     st.rerun()
                 else:
-                    st.error("Ingresa un RNC válido (9 u 11 dígitos) y la Razón Social.")
+                    st.error("Ingresa un Nombre válido y un RNC/Cédula de 9 u 11 dígitos.")
+
+    df_empresas = get_empresas()
+    opciones_emp = {
+        f"{row['rnc']} — {row['razon_social']}": (row["rnc"], row["razon_social"], row["usuario_responsable"])
+        for _, row in df_empresas.iterrows()
+    }
+    labels_list = list(opciones_emp.keys())
+    default_idx = 0
+    if "empresa_rnc_forzada" in st.session_state:
+        for i, lbl in enumerate(labels_list):
+            if lbl.startswith(st.session_state.empresa_rnc_forzada):
+                default_idx = i
+                break
+
+    emp_sel_label = st.selectbox("Empresa Activa en Producción:", labels_list, index=default_idx)
+    empresa_rnc_activa, empresa_nombre_activa, usuario_activo_emp = opciones_emp[emp_sel_label]
+    periodo_activo = st.text_input("Período Fiscal (AAAAMM):", value=datetime.now().strftime("%Y%m"), max_chars=6)
 
     st.divider()
-    st.subheader("Autoguía del Sistema")
+    st.subheader("Asistente IA y Guía de Producción")
     st.markdown("""
-    **Flujo Operativo Completo:**
-    1. **Carga Multiformato + OCR RD:** Sube uno o varios archivos (**PDF, JPG, PNG, Excel, Word, CSV o TXT DGII**). Detecta e-CF (`E31`–`E45`), ITBIS 18%, Propina 10% e ISC.
-    2. **Suplidores Frecuentes:** Autocompleta Razón Social, Gasto DGII y % de Retención por empresa.
-    3. **Validador y Retenciones:** Audita retenciones de ITBIS (`30%`/`100%`) e ISR (`2%`/`10%`) y permite corregir en línea.
-    4. **Exportación Oficial:** Descarga el `.txt` DGII (23 campos) y la Matriz Excel (`.xlsx`).
-    5. **Histórico y Estados:** Guarda cierres mensuales, importa `.txt` enviados y emite el Estado de Ingresos y Egresos.
-    6. **Consola Clásica JS:** Accede a **Iniciar**, **Descargar log** y **Limpiar log** en la pestaña 5.
+    **Guía paso a paso para cierre 100/100:**
+    * **Paso 1 (Carga y Transcripción):** Sube todos tus soportes juntos (**Fotos JPG/PNG, PDF, Excel, Word, CSV, TXT**). El motor OCR transcribe cada comprobante con su **Secuencia** y **Referencia**, guarda el soporte original y autoguarda el histórico.
+    * **Paso 2 (Edición, Nuevos NCF y Procesamiento):** Edita o borra filas, crea comprobantes nuevos (**Consumo B02/E32, Proveedores Informales B11/E41, Gastos Menores B13/E43, Exportaciones/Importaciones**) y guarda el lote procesado.
+    * **Paso 3 (Reportes, Auditoría y Envío DGII):** Revisa el reporte en pantalla, corrige cualquier error marcado, guarda y descarga el paquete final en **TXT DGII**, **Excel (.xlsx)**, **Word (.docx)** y **PDF**.
     """)
 
 # ==============================================================================
-# CUERPO PRINCIPAL FULL SCREEN
+# ESTADO EN MEMORIA DE LA MESA DE TRABAJO
 # ==============================================================================
 if "matriz_actual" not in st.session_state:
-    st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
+    st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_TRABAJO)
 
-st.title(f"BASA 606 Enterprise — {empresa_nombre_activa}")
-st.caption(f"RNC: {empresa_rnc_activa} | Período Activo: {periodo_activo}")
+st.title(f"BASA 606 Enterprise AI — {empresa_nombre_activa}")
+st.caption(f"RNC: {empresa_rnc_activa} | Período Fiscal: {periodo_activo} | Responsable: {usuario_activo_emp or 'Abierto'}")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "1. Carga Multiformato, Validación y Matriz 606",
-    "2. Suplidores Frecuentes por Empresa",
-    "3. Histórico Mensual e Importar TXT Enviados",
-    "4. Estado de Ingresos y Egresos + Gastos DGII",
-    "5. Consola Clásica (Iniciar / Descargar log / Limpiar log)"
+incidencias_live = validar_matriz_606(st.session_state.matriz_actual)
+if st.session_state.matriz_actual.empty:
+    st.markdown(
+        '<div class="ai-guide-box"><strong>Asistente IA:</strong> Tu mesa de trabajo está lista. Ve al <b>Paso 1</b> para cargar tus facturas en PDF, fotos, Excel, Word o TXT, o pasa directo al <b>Paso 2</b> para emitir comprobantes manuales (Consumo, Proveedores Informales, Gastos Menores).</div>',
+        unsafe_allow_html=True
+    )
+elif not incidencias_live.empty:
+    st.markdown(
+        f'<div class="ai-guide-box"><strong>Asistente IA:</strong> Tienes <b>{len(st.session_state.matriz_actual)} registros</b> cargados y <b>{len(incidencias_live)} observaciones fiscales</b> detectadas. Puedes corregirlas directamente en la tabla del <b>Paso 2</b> o en el auditor del <b>Paso 3</b> antes de generar el TXT de la DGII.</div>',
+        unsafe_allow_html=True
+    )
+else:
+    st.markdown(
+        f'<div class="ai-guide-box"><strong>Asistente IA:</strong> Excelente. Los <b>{len(st.session_state.matriz_actual)} registros</b> cumplen con la estructura de la DGII sin errores. Ya puedes descargar tus archivos finales (TXT, Excel, Word y PDF) en el <b>Paso 3</b>.</div>',
+        unsafe_allow_html=True
+    )
+
+# ==============================================================================
+# NAVEGACIÓN PRINCIPAL EN 3 PASOS + HISTÓRICO/SOPORTES + CONSOLA CLÁSICA
+# ==============================================================================
+tab_paso1, tab_paso2, tab_paso3, tab_historico, tab_clasico = st.tabs([
+    "PASO 1: Carga Multiformato y Transcripción IA",
+    "PASO 2: Edición, Nuevos NCF (Informales/Consumo/Gastos) y Proceso",
+    "PASO 3: Reportes, Auditoría Online y Exportación Final DGII",
+    "Histórico Autoguardado y Visor de Soportes",
+    "Consola Clásica (Iniciar / Descargar log / Limpiar log)"
 ])
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 1: CARGA MULTIFORMATO + RETENCIONES + VALIDACIÓN + EDICIÓN EN LÍNEA
+# PASO 1: CARGA DE EVIDENCIAS EN TODOS LOS FORMATOS + TRANSCRIPCIÓN + AUTOGUARDADO
 # ------------------------------------------------------------------------------
-with tab1:
-    st.subheader("Importación Multiarchivo y Multiformato (OCR Especializado RD)")
-    archivos = st.file_uploader(
-        "Selecciona uno o múltiples archivos (PDF, JPG, PNG, Excel, Word, CSV, TXT):",
+with tab_paso1:
+    st.subheader("Paso 1: Carga Simultánea de Evidencias Digitales y Transcripción en Línea")
+    st.write("Sube múltiples archivos a la vez (**PDF, JPG, PNG, Excel, Word, CSV, TXT**). Cada documento recibirá un **Número de Secuencia**, una **Referencia única**, respaldo en bóveda y **autoguardado en histórico**.")
+
+    archivos_subidos = st.file_uploader(
+        "Arrastra o selecciona todos tus soportes digitales (Multiformato simultáneo):",
         type=["pdf", "jpg", "jpeg", "png", "webp", "xlsx", "xls", "docx", "doc", "csv", "txt"],
-        accept_multiple_files=True
+        accept_multiple_files=True,
+        key="uploader_paso1"
     )
 
-    col_imp1, col_imp2, col_imp3 = st.columns([2, 2, 2])
-    with col_imp1:
-        if st.button("Procesar e Importar Archivos Seleccionados", type="primary", use_container_width=True):
-            if archivos:
-                df_nuevo = process_uploaded_files(archivos, empresa_rnc_activa)
-                if not df_nuevo.empty:
-                    st.session_state.matriz_actual = pd.concat(
-                        [st.session_state.matriz_actual, df_nuevo], ignore_index=True
+    col_p1_a, col_p1_b = st.columns([2, 2])
+    with col_p1_a:
+        if st.button("Transcribir Evidencias y Autoguardar en Histórico", type="primary", use_container_width=True):
+            if archivos_subidos:
+                with st.spinner("Transcribiendo documentos y extrayendo datos fiscales..."):
+                    seq_inicio = len(st.session_state.matriz_actual) + 1
+                    df_transcrito = transcribir_lote_evidencias(
+                        archivos_subidos,
+                        empresa_rnc_activa,
+                        periodo_activo,
+                        seq_inicio
                     )
-                    st.success(f"Se importaron {len(df_nuevo)} registros desde {len(archivos)} archivo(s).")
-                else:
-                    st.warning("No se pudieron extraer registros estructurados de los archivos cargados.")
+                    if not df_transcrito.empty:
+                        st.session_state.matriz_actual = renumerar_secuencias(
+                            pd.concat([st.session_state.matriz_actual, df_transcrito], ignore_index=True),
+                            periodo_activo
+                        )
+                        autoguardar_historico(
+                            empresa_rnc_activa,
+                            periodo_activo,
+                            "PASO_1_TRANSCRIPCION_AUTO",
+                            f"AutoGuardado_Paso1_{datetime.now().strftime('%H%M%S')}",
+                            st.session_state.matriz_actual
+                        )
+                        st.success(f"Transcripción completada: {len(df_transcrito)} registros procesados y autoguardados en el histórico.")
+                    else:
+                        st.warning("No se detectaron datos legibles en los archivos seleccionados.")
             else:
-                st.warning("Selecciona primero uno o varios archivos.")
+                st.warning("Selecciona al menos un archivo (PDF, imagen, Excel, Word o TXT).")
 
-    with col_imp2:
-        if st.button("Agregar Fila Manual Vacía", use_container_width=True):
-            st.session_state.matriz_actual = pd.concat(
-                [st.session_state.matriz_actual, pd.DataFrame([empty_row("Captura Manual")])],
-                ignore_index=True
-            )
+    with col_p1_b:
+        if st.button("Limpiar Mesa de Trabajo Actual", use_container_width=True):
+            st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_TRABAJO)
             st.rerun()
 
-    with col_imp3:
-        if st.button("Vaciar Mesa de Trabajo Actual", use_container_width=True):
-            st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
-            st.rerun()
+    if not st.session_state.matriz_actual.empty:
+        st.divider()
+        st.subheader("Resultados Transcritos en Línea (Con Secuencia, Referencia y Soporte)")
+        cols_vista_p1 = [
+            "Secuencia", "Referencia", "RNC_Cedula", "Nombre_Suplidor",
+            "NCF", "Fecha_Comprobante", "Total_Monto_Facturado",
+            "ITBIS_Facturado", "Monto_Propina_Legal", "Impuesto_Selectivo_Consumo",
+            "Soporte_Archivo", "Soporte_ID"
+        ]
+        st.dataframe(st.session_state.matriz_actual[cols_vista_p1], use_container_width=True, hide_index=True)
 
-    with st.expander("Asistente Automático de Retenciones DGII (ITBIS 30%/100% e ISR 2%/10%)", expanded=False):
-        c_ret1, c_ret2, c_ret3 = st.columns([2, 2, 2])
-        with c_ret1:
-            tasa_pf_sel = st.selectbox(
-                "Tasa ISR por defecto para Personas Físicas:",
-                [("10% Honorarios Profesionales (Código 02)", 0.10), ("2% Servicios Técnicos / Otras Rentas (Código 03)", 0.02)],
-                format_func=lambda x: x[0]
-            )
-        with c_ret2:
-            ret_30_check = st.checkbox("Aplicar 30% ITBIS a servicios de Personas Jurídicas (Norma 02-05)", value=True)
-        with c_ret3:
-            if st.button("Aplicar Retenciones a la Matriz Actual", use_container_width=True):
-                if not st.session_state.matriz_actual.empty:
-                    st.session_state.matriz_actual = aplicar_retenciones_automaticas(
-                        st.session_state.matriz_actual,
-                        tasa_isr_pf=tasa_pf_sel[1],
-                        aplicar_30_juridico=ret_30_check
+        soportes_disponibles = st.session_state.matriz_actual[st.session_state.matriz_actual["Soporte_ID"] > 0]
+        if not soportes_disponibles.empty:
+            with st.expander("Abrir / Ver Soporte Original Adjunto en el Navegador", expanded=False):
+                opciones_sop = {
+                    f"Seq {int(r['Secuencia'])} | {r['Referencia']} — {r['Soporte_Archivo']} (ID #{int(r['Soporte_ID'])})": int(r["Soporte_ID"])
+                    for _, r in soportes_disponibles.iterrows()
+                }
+                sop_sel_lbl = st.selectbox("Selecciona el registro para abrir su evidencia:", list(opciones_sop.keys()), key="visor_sop_p1")
+                sop_id_ver = opciones_sop[sop_sel_lbl]
+                detalle = get_soporte_detalle(sop_id_ver)
+                if detalle:
+                    nom_f, ext_f, mime_f, sha_f, txt_ocr, blob_f, fecha_f = detalle
+                    st.caption(f"Archivo: `{nom_f}` | Hash SHA-256: `{sha_f[:20]}...` | Subido: {fecha_f}")
+                    st.download_button(
+                        label=f"Abrir / Descargar Original ({nom_f}) para PDF / Office Online / Navegador",
+                        data=blob_f,
+                        file_name=nom_f,
+                        mime=mime_f
                     )
-                    st.success("Retenciones calculadas y aplicadas según reglas DGII.")
+                    if ext_f in (".jpg", ".jpeg", ".png", ".webp"):
+                        st.image(blob_f, caption=nom_f, use_container_width=True)
+                    elif ext_f == ".pdf":
+                        b64_pdf = base64.b64encode(blob_f).decode("utf-8")
+                        st.markdown(
+                            f'<iframe src="data:application/pdf;base64,{b64_pdf}" width="100%" height="550" type="application/pdf"></iframe>',
+                            unsafe_allow_html=True
+                        )
+                    else:
+                        st.text_area("Contenido / Transcripción extraída del documento:", value=txt_ocr, height=220)
+
+# ------------------------------------------------------------------------------
+# PASO 2: EDITAR, BORRAR, CREAR NUEVOS NCF (CONSUMO, INFORMALES, GASTOS MENORES, EXP/IMP)
+# ------------------------------------------------------------------------------
+with tab_paso2:
+    st.subheader("Paso 2: Creación de Nuevos NCF y Edición / Depuración de la Relación")
+
+    with st.expander("Crear Nuevo Comprobante NCF / e-CF en Línea (Consumo, Proveedores Informales, Gastos Menores, Exp/Imp)", expanded=True):
+        with st.form("form_nuevo_ncf_online"):
+            c_n1, c_n2, c_n3, c_n4 = st.columns(4)
+            with c_n1:
+                nuevo_tipo_ncf = st.selectbox(
+                    "Tipo de Comprobante (NCF / e-CF):",
+                    list(TIPOS_NCF_DGII.keys()),
+                    format_func=lambda k: TIPOS_NCF_DGII[k],
+                    index=4
+                )
+            with c_n2:
+                nuevo_ncf_num = st.text_input("Número de NCF Completo (ej. B1100000001 o E410000000001):", value="B1100000001")
+            with c_n3:
+                nuevo_rnc = st.text_input("RNC / Cédula del Proveedor (o RNC Empresa si es Gasto Menor):")
+            with c_n4:
+                nuevo_suplidor = st.text_input("Nombre / Razón Social del Proveedor:")
+
+            c_n5, c_n6, c_n7, c_n8 = st.columns(4)
+            with c_n5:
+                nuevo_tipo_gasto = st.selectbox(
+                    "Concepto de Gasto DGII:",
+                    list(TIPOS_BIENES_SERVICIOS_606.keys()),
+                    format_func=lambda k: TIPOS_BIENES_SERVICIOS_606[k],
+                    index=1
+                )
+            with c_n6:
+                nueva_fecha = st.text_input("Fecha Comprobante (AAAAMMDD):", value=datetime.now().strftime("%Y%m%d"), max_chars=8)
+            with c_n7:
+                nuevo_monto_serv = st.number_input("Monto Facturado Servicios (RD$):", min_value=0.0, step=100.0)
+            with c_n8:
+                nuevo_monto_bienes = st.number_input("Monto Facturado Bienes (RD$):", min_value=0.0, step=100.0)
+
+            c_n9, c_n10, c_n11, c_n12 = st.columns(4)
+            with c_n9:
+                nuevo_itbis = st.number_input("ITBIS Facturado (RD$):", min_value=0.0, step=10.0)
+            with c_n10:
+                nuevo_itbis_ret = st.number_input("ITBIS Retenido (RD$):", min_value=0.0, step=10.0)
+            with c_n11:
+                nuevo_tipo_isr = st.selectbox(
+                    "Tipo Retención ISR:",
+                    ["", "01", "02", "03", "04", "07"],
+                    format_func=lambda k: "Sin retención ISR" if k == "" else TIPOS_RETENCION_ISR_606[k]
+                )
+            with c_n12:
+                nuevo_monto_isr = st.number_input("Monto Retención ISR (RD$):", min_value=0.0, step=10.0)
+
+            guardar_en_catalogo = st.checkbox("Guardar también este proveedor en el Catálogo de Suplidores Frecuentes de la empresa", value=False)
+
+            if st.form_submit_button("Agregar Comprobante a la Relación y Autoguardar", type="primary"):
+                rnc_clean = re.sub(r"\D", "", nuevo_rnc)
+                total_nuevo = round(nuevo_monto_serv + nuevo_monto_bienes, 2)
+                if total_nuevo <= 0:
+                    st.error("El monto de servicios o bienes debe ser mayor a 0.00.")
+                else:
+                    seq_n = len(st.session_state.matriz_actual) + 1
+                    ref_n = f"REF-{periodo_activo}-{seq_n:04d}"
+                    fila_nueva = empty_row(seq_n, ref_n, f"Emisión Online ({nuevo_tipo_ncf})", 0)
+                    fila_nueva["RNC_Cedula"] = rnc_clean or empresa_rnc_activa
+                    fila_nueva["Nombre_Suplidor"] = nuevo_suplidor.strip().upper() or TIPOS_NCF_DGII[nuevo_tipo_ncf]
+                    fila_nueva["Tipo_Id"] = "1" if len(fila_nueva["RNC_Cedula"]) == 9 else "2"
+                    fila_nueva["Tipo_Bienes_Servicios"] = nuevo_tipo_gasto
+                    fila_nueva["NCF"] = nuevo_ncf_num.strip().upper()
+                    fila_nueva["Fecha_Comprobante"] = re.sub(r"\D", "", nueva_fecha)[:8]
+                    fila_nueva["Fecha_Pago"] = fila_nueva["Fecha_Comprobante"]
+                    fila_nueva["Monto_Facturado_Servicios"] = round(nuevo_monto_serv, 2)
+                    fila_nueva["Monto_Facturado_Bienes"] = round(nuevo_monto_bienes, 2)
+                    fila_nueva["Total_Monto_Facturado"] = total_nuevo
+                    fila_nueva["ITBIS_Facturado"] = round(nuevo_itbis, 2)
+                    fila_nueva["ITBIS_Retenido"] = round(nuevo_itbis_ret, 2)
+                    fila_nueva["ITBIS_por_Adelantar"] = max(0.0, round(nuevo_itbis - nuevo_itbis_ret, 2))
+                    fila_nueva["Tipo_Retencion_ISR"] = nuevo_tipo_isr
+                    fila_nueva["Monto_Retencion_Renta"] = round(nuevo_monto_isr, 2)
+
+                    st.session_state.matriz_actual = renumerar_secuencias(
+                        pd.concat([st.session_state.matriz_actual, pd.DataFrame([fila_nueva])], ignore_index=True),
+                        periodo_activo
+                    )
+
+                    if guardar_en_catalogo and len(rnc_clean) in (9, 11) and nuevo_suplidor.strip():
+                        pct_itb = round((nuevo_itbis_ret / nuevo_itbis) * 100, 0) if nuevo_itbis > 0 else 0.0
+                        pct_is = round((nuevo_monto_isr / total_nuevo) * 100, 0) if total_nuevo > 0 else 0.0
+                        upsert_suplidor_frecuente(
+                            empresa_rnc_activa, rnc_clean, nuevo_suplidor,
+                            nuevo_tipo_gasto, "02", pct_itb, nuevo_tipo_isr, pct_is
+                        )
+
+                    autoguardar_historico(
+                        empresa_rnc_activa,
+                        periodo_activo,
+                        "PASO_2_NUEVO_NCF",
+                        f"NuevoNCF_{fila_nueva['NCF']}_{datetime.now().strftime('%H%M%S')}",
+                        st.session_state.matriz_actual
+                    )
+                    st.success(f"Comprobante {fila_nueva['NCF']} agregado y autoguardado con Referencia {ref_n}.")
                     st.rerun()
 
     st.divider()
+    st.subheader("Editar, Borrar o Procesar Relación de Facturas en Línea")
+    st.caption("Haz doble clic sobre cualquier celda para corregir valores, selecciona filas a la izquierda y presiona Supr/Delete para borrarlas.")
 
-    df_incidencias = validar_matriz_606(st.session_state.matriz_actual)
-
-    m1, m2, m3, m4 = st.columns(4)
-    total_regs = len(st.session_state.matriz_actual)
-    total_fact_actual = pd.to_numeric(st.session_state.matriz_actual["Total_Monto_Facturado"], errors="coerce").fillna(0).sum() if total_regs else 0.0
-    total_itbis_actual = pd.to_numeric(st.session_state.matriz_actual["ITBIS_Facturado"], errors="coerce").fillna(0).sum() if total_regs else 0.0
-    total_errores = len(df_incidencias)
-
-    m1.metric("Registros en Mesa", f"{total_regs}")
-    m2.metric("Total Facturado (RD$)", f"{total_fact_actual:,.2f}")
-    m3.metric("Total ITBIS (RD$)", f"{total_itbis_actual:,.2f}")
-    m4.metric("Incidencias / Fallos", f"{total_errores}")
-
-    if not df_incidencias.empty:
-        with st.expander(f"Reporte de Incidencias y Fallos Detectados ({total_errores}) — Corrige en la tabla inferior", expanded=True):
-            st.dataframe(df_incidencias, use_container_width=True, hide_index=True)
-    elif total_regs > 0:
-        st.success("Validación DGII superada: 0 incidencias detectadas en la matriz.")
-
-    st.subheader("Editor en Línea de Matriz 606 (Edita celdas, agrega o borra filas)")
-    df_editado = st.data_editor(
+    df_editado_p2 = st.data_editor(
         st.session_state.matriz_actual,
         num_rows="dynamic",
         use_container_width=True,
-        key="editor_matriz_606"
+        key="editor_paso2"
     )
-    st.session_state.matriz_actual = df_editado
 
-    df_incidencias_post = validar_matriz_606(st.session_state.matriz_actual)
+    col_p2_1, col_p2_2, col_p2_3 = st.columns(3)
+    with col_p2_1:
+        if st.button("Aplicar Retenciones Automáticas DGII (30%/100% ITBIS y 2%/10% ISR)", use_container_width=True):
+            df_con_ret = aplicar_retenciones_automaticas(df_editado_p2)
+            st.session_state.matriz_actual = renumerar_secuencias(df_con_ret, periodo_activo)
+            st.success("Retenciones aplicadas conforme a reglas DGII.")
+            st.rerun()
 
-    st.divider()
-    st.subheader("Guardar en Histórico y Exportar Formatos Oficiales")
-    col_exp1, col_exp2, col_exp3 = st.columns(3)
+    with col_p2_2:
+        if st.button("Recalcular Totales y Secuencias", use_container_width=True):
+            df_recalc = df_editado_p2.copy()
+            for idx, r in df_recalc.iterrows():
+                s_val = pd.to_numeric(r.get("Monto_Facturado_Servicios", 0), errors="coerce") or 0.0
+                b_val = pd.to_numeric(r.get("Monto_Facturado_Bienes", 0), errors="coerce") or 0.0
+                if (s_val + b_val) > 0:
+                    df_recalc.at[idx, "Total_Monto_Facturado"] = round(s_val + b_val, 2)
+            st.session_state.matriz_actual = renumerar_secuencias(df_recalc, periodo_activo)
+            st.success("Totales y números de secuencia actualizados.")
+            st.rerun()
 
-    with col_exp1:
-        etiqueta_guardado = st.text_input("Nombre del lote / cierre mensual:", value=f"Cierre_606_{periodo_activo}")
-        if st.button("Guardar Operación en Histórico Mensual", use_container_width=True):
-            if not st.session_state.matriz_actual.empty:
-                save_historico_lote(
-                    empresa_rnc_activa,
-                    periodo_activo,
-                    "OPERACION_MENSUAL",
-                    etiqueta_guardado,
-                    st.session_state.matriz_actual
-                )
-                st.success("Operación guardada en el histórico de la empresa.")
-            else:
-                st.warning("La matriz está vacía.")
-
-    with col_exp2:
-        if not st.session_state.matriz_actual.empty:
-            excel_bytes = generar_excel_matriz_606(
+    with col_p2_3:
+        if st.button("Guardar y Procesar en Histórico", type="primary", use_container_width=True):
+            df_final_p2 = renumerar_secuencias(df_editado_p2, periodo_activo)
+            st.session_state.matriz_actual = df_final_p2
+            autoguardar_historico(
                 empresa_rnc_activa,
-                empresa_nombre_activa,
                 periodo_activo,
-                st.session_state.matriz_actual,
-                df_incidencias_post
+                "PASO_2_PROCESADO",
+                f"Lote_Procesado_{periodo_activo}_{datetime.now().strftime('%H%M%S')}",
+                df_final_p2
             )
-            st.download_button(
-                label="Descargar Matriz Excel 606 + Incidencias (.xlsx)",
-                data=excel_bytes,
-                file_name=f"Matriz_DGII_606_{empresa_rnc_activa}_{periodo_activo}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
+            st.success("Relación procesada y guardada en el histórico de la empresa.")
 
-    with col_exp3:
-        if not st.session_state.matriz_actual.empty:
-            txt_dgii = generar_txt_dgii_606(empresa_rnc_activa, periodo_activo, st.session_state.matriz_actual)
+# ------------------------------------------------------------------------------
+# PASO 3: GENERAR REPORTES, AUDITORÍA DE ERRORES ONLINE Y EXPORTACIÓN FINAL DGII
+# ------------------------------------------------------------------------------
+with tab_paso3:
+    st.subheader("Paso 3: Reportes en Pantalla, Auditoría de Errores Online y Paquete Final DGII")
+
+    if st.session_state.matriz_actual.empty:
+        st.info("Aún no hay registros cargados para generar reportes. Ve al Paso 1 o Paso 2.")
+    else:
+        df_rep = st.session_state.matriz_actual
+        df_err = validar_matriz_606(df_rep)
+
+        total_fact_r = pd.to_numeric(df_rep["Total_Monto_Facturado"], errors="coerce").fillna(0.0).sum()
+        total_itbis_r = pd.to_numeric(df_rep["ITBIS_Facturado"], errors="coerce").fillna(0.0).sum()
+        total_ret_itbis_r = pd.to_numeric(df_rep["ITBIS_Retenido"], errors="coerce").fillna(0.0).sum()
+        total_ret_isr_r = pd.to_numeric(df_rep["Monto_Retencion_Renta"], errors="coerce").fillna(0.0).sum()
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Comprobantes", f"{len(df_rep)}")
+        k2.metric("Monto Facturado", f"RD$ {total_fact_r:,.2f}")
+        k3.metric("ITBIS Facturado", f"RD$ {total_itbis_r:,.2f}")
+        k4.metric("ITBIS Retenido", f"RD$ {total_ret_itbis_r:,.2f}")
+        k5.metric("ISR Retenido", f"RD$ {total_ret_isr_r:,.2f}")
+
+        st.divider()
+        if not df_err.empty:
+            st.error(f"Se detectaron {len(df_err)} incidencia(s) antes del envío DGII. Corrígelas directamente en la tabla de abajo y presiona 'Guardar Correcciones':")
+            st.dataframe(df_err, use_container_width=True, hide_index=True)
+        else:
+            st.success("Auditoría Fiscal DGII 100/100 aprobada: 0 errores encontrados. Listo para generar archivos finales.")
+
+        st.subheader("Vista Previa y Corrección Final en Línea")
+        df_corregido_p3 = st.data_editor(
+            st.session_state.matriz_actual,
+            num_rows="dynamic",
+            use_container_width=True,
+            key="editor_paso3_final"
+        )
+
+        if st.button("Guardar Correcciones Finales en Histórico", type="primary"):
+            df_salvado = renumerar_secuencias(df_corregido_p3, periodo_activo)
+            st.session_state.matriz_actual = df_salvado
+            autoguardar_historico(
+                empresa_rnc_activa,
+                periodo_activo,
+                "PASO_3_CIERRE_FINAL",
+                f"Cierre_Definitivo_DGII_{periodo_activo}",
+                df_salvado
+            )
+            st.success("Cambios salvados y consolidados en el histórico definitivo.")
+            st.rerun()
+
+        st.divider()
+        st.subheader("Descarga de Archivos Finales Listos para Envío DGII y Respaldo")
+        df_para_exportar = st.session_state.matriz_actual
+        df_inc_export = validar_matriz_606(df_para_exportar)
+
+        col_d1, col_d2, col_d3, col_d4 = st.columns(4)
+
+        with col_d1:
+            txt_final = generar_txt_dgii_606(empresa_rnc_activa, periodo_activo, df_para_exportar)
             st.download_button(
-                label="Descargar Archivo Oficial DGII (.txt)",
-                data=txt_dgii.encode("utf-8"),
+                label="1. Descargar TXT Oficial DGII (.txt)",
+                data=txt_final.encode("utf-8"),
                 file_name=f"DGII_F_606_{empresa_rnc_activa}_{periodo_activo}.txt",
                 mime="text/plain",
                 use_container_width=True
             )
 
-# ------------------------------------------------------------------------------
-# PESTAÑA 2: CATÁLOGO DE SUPLIDORES FRECUENTES POR EMPRESA
-# ------------------------------------------------------------------------------
-with tab2:
-    st.subheader(f"Catálogo de Suplidores Frecuentes — {empresa_nombre_activa}")
-    st.caption("Cada factura importada cuyo RNC/Cédula coincida con este catálogo heredará automáticamente su Razón Social, Tipo de Gasto DGII y Retenciones.")
-
-    with st.form("form_suplidor_frecuente"):
-        c_s1, c_s2, c_s3 = st.columns([1.5, 2.5, 2])
-        with c_s1:
-            sup_rnc = st.text_input("RNC / Cédula del Suplidor:")
-        with c_s2:
-            sup_razon = st.text_input("Razón Social / Nombre del Suplidor:")
-        with c_s3:
-            sup_tipo_bs = st.selectbox(
-                "Tipo de Gasto DGII (606):",
-                list(TIPOS_BIENES_SERVICIOS_606.keys()),
-                format_func=lambda k: TIPOS_BIENES_SERVICIOS_606[k],
-                index=1
+        with col_d2:
+            xlsx_final = generar_excel_final_606(
+                empresa_rnc_activa, empresa_nombre_activa, periodo_activo, df_para_exportar, df_inc_export
             )
-
-        c_s4, c_s5, c_s6, c_s7 = st.columns([1.5, 1.5, 2, 1.5])
-        with c_s4:
-            sup_forma_pago = st.selectbox(
-                "Forma de Pago Habitual:",
-                list(FORMAS_PAGO_606.keys()),
-                format_func=lambda k: FORMAS_PAGO_606[k],
-                index=1
-            )
-        with c_s5:
-            sup_pct_itbis = st.selectbox(
-                "% Retención ITBIS:",
-                [0.0, 30.0, 100.0],
-                format_func=lambda x: f"{int(x)}%"
-            )
-        with c_s6:
-            sup_tipo_isr = st.selectbox(
-                "Código Retención ISR:",
-                ["", "01", "02", "03", "04", "07"],
-                format_func=lambda k: "Sin retención ISR" if k == "" else TIPOS_RETENCION_ISR_606[k]
-            )
-        with c_s7:
-            sup_pct_isr = st.selectbox(
-                "% Retención ISR:",
-                [0.0, 2.0, 5.0, 10.0],
-                format_func=lambda x: f"{int(x)}%"
-            )
-
-        if st.form_submit_button("Guardar / Actualizar Suplidor Frecuente", type="primary"):
-            rnc_limpio = re.sub(r"\D", "", sup_rnc)
-            if len(rnc_limpio) in (9, 11) and sup_razon.strip():
-                upsert_suplidor_frecuente(
-                    empresa_rnc_activa,
-                    rnc_limpio,
-                    sup_razon,
-                    sup_tipo_bs,
-                    sup_forma_pago,
-                    sup_pct_itbis,
-                    sup_tipo_isr,
-                    sup_pct_isr
-                )
-                st.success(f"Suplidor '{sup_razon.upper()}' guardado para {empresa_nombre_activa}.")
-                st.rerun()
-            else:
-                st.error("Verifica que el RNC/Cédula tenga 9 u 11 dígitos y que la Razón Social no esté vacía.")
-
-    st.divider()
-    df_sup_empresa = get_suplidores_empresa(empresa_rnc_activa)
-
-    if df_sup_empresa.empty:
-        st.info("Aún no hay suplidores frecuentes registrados para esta empresa.")
-    else:
-        st.dataframe(df_sup_empresa, use_container_width=True, hide_index=True)
-
-        col_act1, col_act2, col_act3 = st.columns([2, 2, 2])
-        with col_act1:
-            if st.button("Aplicar Catálogo a Facturas en Mesa Actual", use_container_width=True):
-                if not st.session_state.matriz_actual.empty:
-                    st.session_state.matriz_actual = autocompletar_con_suplidores(
-                        st.session_state.matriz_actual, empresa_rnc_activa
-                    )
-                    st.success("Mesa de trabajo actualizada con los datos del catálogo de suplidores.")
-                else:
-                    st.warning("No hay facturas cargadas en la mesa de trabajo.")
-
-        with col_act2:
-            out_sup = io.BytesIO()
-            with pd.ExcelWriter(out_sup, engine="openpyxl") as writer:
-                df_sup_empresa.to_excel(writer, sheet_name="Suplidores_Frecuentes", index=False)
             st.download_button(
-                "Exportar Catálogo a Excel (.xlsx)",
-                data=out_sup.getvalue(),
-                file_name=f"Suplidores_606_{empresa_rnc_activa}.xlsx",
+                label="2. Descargar Matriz Excel (.xlsx)",
+                data=xlsx_final,
+                file_name=f"Matriz_DGII_606_{empresa_rnc_activa}_{periodo_activo}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
 
-        with col_act3:
-            sup_del_id = st.selectbox(
-                "Eliminar suplidor (ID):",
-                df_sup_empresa["id"].tolist(),
-                format_func=lambda x: f"ID {x} - {df_sup_empresa[df_sup_empresa['id']==x]['razon_social'].values[0]}"
+        with col_d3:
+            docx_final = generar_word_reporte_606(
+                empresa_rnc_activa, empresa_nombre_activa, periodo_activo, df_para_exportar
             )
-            if st.button("Borrar Suplidor Seleccionado", use_container_width=True):
-                delete_suplidor_frecuente(int(sup_del_id))
-                st.warning("Suplidor eliminado.")
-                st.rerun()
-
-# ------------------------------------------------------------------------------
-# PESTAÑA 3: HISTÓRICO MENSUAL, TRABAJOS VIEJOS E IMPORTAR TXT ENVIADO
-# ------------------------------------------------------------------------------
-with tab3:
-    st.subheader("Importar Archivo TXT 606 Enviado Anteriormente (Trabajos Viejos)")
-    col_old1, col_old2, col_old3 = st.columns([2, 2, 2])
-    with col_old1:
-        txt_viejo = st.file_uploader("Cargar archivo .TXT 606 enviado:", type=["txt"], key="upload_txt_viejo")
-    with col_old2:
-        periodo_viejo = st.text_input("Período del trabajo viejo (AAAAMM):", value="202610", max_chars=6)
-    with col_old3:
-        etiqueta_vieja = st.text_input("Descripción del trabajo viejo:", value="TXT Enviado DGII Histórico")
-
-    if st.button("Importar y Guardar TXT Enviado en Histórico"):
-        if txt_viejo is not None:
-            contenido_txt = txt_viejo.read().decode("utf-8", errors="ignore")
-            df_txt_old = pd.DataFrame(parse_text_to_606_rows(contenido_txt, txt_viejo.name), columns=COLUMNAS_MATRIZ_606)
-            df_txt_old = autocompletar_con_suplidores(df_txt_old, empresa_rnc_activa)
-            if not df_txt_old.empty:
-                save_historico_lote(
-                    empresa_rnc_activa,
-                    periodo_viejo,
-                    "TXT_ENVIADO_HISTORICO",
-                    etiqueta_vieja,
-                    df_txt_old
+            if docx_final:
+                st.download_button(
+                    label="3. Descargar Informe Word (.docx)",
+                    data=docx_final,
+                    file_name=f"Informe_606_{empresa_rnc_activa}_{periodo_activo}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True
                 )
-                st.success(f"Archivo histórico guardado con {len(df_txt_old)} registros.")
-            else:
-                st.error("El archivo TXT no contiene líneas válidas del Formato 606.")
-        else:
-            st.warning("Selecciona un archivo .txt primero.")
 
-    st.divider()
-    st.subheader(f"Histórico de Operaciones Guardadas — {empresa_nombre_activa}")
+        with col_d4:
+            pdf_final = generar_pdf_reporte_606(
+                empresa_rnc_activa, empresa_nombre_activa, periodo_activo, df_para_exportar
+            )
+            if pdf_final:
+                st.download_button(
+                    label="4. Descargar Reporte PDF (.pdf)",
+                    data=pdf_final,
+                    file_name=f"Reporte_606_{empresa_rnc_activa}_{periodo_activo}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True
+                )
+
+        with st.expander("Vista Previa del Contenido Exacto del Archivo .TXT DGII", expanded=False):
+            st.code(txt_final, language="text")
+
+# ------------------------------------------------------------------------------
+# HISTÓRICO AUTOGUARDADO Y BÓVEDA DE SOPORTES ADJUNTOS
+# ------------------------------------------------------------------------------
+with tab_historico:
+    st.subheader(f"Histórico de Operaciones Autoguardadas — {empresa_nombre_activa}")
     df_hist = get_historico_empresa(empresa_rnc_activa)
 
     if df_hist.empty:
-        st.info("Esta empresa aún no tiene lotes guardados en su histórico.")
+        st.info("No hay operaciones autoguardadas aún para esta empresa.")
     else:
         st.dataframe(
-            df_hist[["id", "periodo", "tipo_registro", "etiqueta", "total_registros", "total_facturado", "total_itbis", "guardado_en"]],
+            df_hist[["id", "periodo", "fase_origen", "etiqueta", "total_registros", "total_facturado", "total_itbis", "guardado_en"]],
             use_container_width=True,
             hide_index=True
         )
 
-        lote_ids = df_hist["id"].tolist()
-        lote_sel_id = st.selectbox(
-            "Selecciona el ID del lote histórico para editar en línea, cargar a la mesa de trabajo o eliminar:",
-            lote_ids
-        )
-        fila_lote = df_hist[df_hist["id"] == lote_sel_id].iloc[0]
-        df_lote_data = pd.read_json(io.StringIO(fila_lote["datos_json"]), orient="records")
+        lote_sel = st.selectbox("Selecciona un Lote Histórico (ID) para abrir, editar o eliminar:", df_hist["id"].tolist())
+        fila_lote = df_hist[df_hist["id"] == lote_sel].iloc[0]
+        df_lote_restaurado = pd.read_json(io.StringIO(fila_lote["datos_json"]), orient="records")
 
-        st.markdown(f"**Editando Lote #{lote_sel_id} — Período `{fila_lote['periodo']}` ({fila_lote['etiqueta']})**")
-        df_lote_editado = st.data_editor(df_lote_data, num_rows="dynamic", use_container_width=True, key=f"hist_editor_{lote_sel_id}")
-
-        col_h1, col_h2, col_h3, col_h4 = st.columns(4)
-        with col_h1:
-            if st.button("Guardar Cambios en este Histórico", use_container_width=True):
-                update_historico_lote(int(lote_sel_id), fila_lote["etiqueta"], df_lote_editado)
+        df_lote_mod = st.data_editor(df_lote_restaurado, num_rows="dynamic", use_container_width=True, key=f"edit_hist_{lote_sel}")
+        ch1, ch2, ch3 = st.columns(3)
+        with ch1:
+            if st.button("Cargar Lote a la Mesa de Trabajo", use_container_width=True):
+                st.session_state.matriz_actual = df_lote_mod
+                st.success("Lote cargado en los Pasos 1, 2 y 3.")
+        with ch2:
+            if st.button("Actualizar Cambios en este Histórico", use_container_width=True):
+                update_historico_lote(int(lote_sel), df_lote_mod)
                 st.success("Histórico actualizado.")
                 st.rerun()
-        with col_h2:
-            if st.button("Cargar Lote a Mesa Principal", use_container_width=True):
-                st.session_state.matriz_actual = df_lote_editado
-                st.success("Lote cargado en la pestaña 1.")
-        with col_h3:
-            excel_hist = generar_excel_matriz_606(
-                empresa_rnc_activa,
-                empresa_nombre_activa,
-                fila_lote["periodo"],
-                df_lote_editado,
-                validar_matriz_606(df_lote_editado)
-            )
-            st.download_button(
-                "Exportar Lote a Excel (.xlsx)",
-                data=excel_hist,
-                file_name=f"Historico_606_{empresa_rnc_activa}_{fila_lote['periodo']}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
-        with col_h4:
-            if st.button("Borrar este Lote Histórico", use_container_width=True):
-                delete_historico_lote(int(lote_sel_id))
-                st.warning("Lote eliminado del histórico.")
+        with ch3:
+            if st.button("Eliminar Lote Histórico", use_container_width=True):
+                delete_historico_lote(int(lote_sel))
+                st.warning("Lote eliminado.")
                 st.rerun()
-
-# ------------------------------------------------------------------------------
-# PESTAÑA 4: ESTADO DE INGRESOS Y EGRESOS + ACUMULADO DE GASTOS SEGÚN DGII
-# ------------------------------------------------------------------------------
-with tab4:
-    st.subheader("Registro de Ingresos y Egresos Complementarios")
-    with st.form("form_movimiento_financiero"):
-        c_m1, c_m2, c_m3, c_m4 = st.columns(4)
-        with c_m1:
-            tipo_mov = st.selectbox("Tipo:", ["INGRESO", "EGRESO"])
-        with c_m2:
-            concepto_mov = st.text_input("Concepto / Cliente / Suplidor:")
-        with c_m3:
-            cat_dgii_mov = st.selectbox("Categoría Gasto DGII (si aplica):", list(TIPOS_BIENES_SERVICIOS_606.values()))
-        with c_m4:
-            monto_mov = st.number_input("Monto (RD$):", min_value=0.0, step=100.0)
-        itbis_mov = st.number_input("ITBIS Asociado (RD$):", min_value=0.0, step=10.0)
-
-        if st.form_submit_button("Registrar Movimiento"):
-            if concepto_mov.strip() and monto_mov > 0:
-                conn = sqlite3.connect(DB_PATH)
-                cur = conn.cursor()
-                cur.execute("""
-                    INSERT INTO ingresos_egresos (empresa_rnc, periodo, tipo_movimiento, concepto, categoria_dgii, monto, itbis, fecha)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (empresa_rnc_activa, periodo_activo, tipo_mov, concepto_mov.strip(), cat_dgii_mov, float(monto_mov), float(itbis_mov), datetime.now().strftime("%Y-%m-%d")))
-                conn.commit()
-                conn.close()
-                st.success("Movimiento registrado.")
-                st.rerun()
-
-    conn = sqlite3.connect(DB_PATH)
-    df_movs = pd.read_sql_query(
-        "SELECT id, periodo, tipo_movimiento, concepto, categoria_dgii, monto, itbis, fecha FROM ingresos_egresos WHERE empresa_rnc = ?",
-        conn,
-        params=(empresa_rnc_activa,)
-    )
-    conn.close()
-
-    df_hist_all = get_historico_empresa(empresa_rnc_activa)
-    frames_606 = []
-    for _, hrow in df_hist_all.iterrows():
-        frames_606.append(pd.read_json(io.StringIO(hrow["datos_json"]), orient="records"))
-    if not st.session_state.matriz_actual.empty:
-        frames_606.append(st.session_state.matriz_actual)
-
-    df_consolidado_606 = pd.concat(frames_606, ignore_index=True) if frames_606 else pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
-
-    total_ingresos = df_movs[df_movs["tipo_movimiento"] == "INGRESO"]["monto"].sum() if not df_movs.empty else 0.0
-    egresos_manuales = df_movs[df_movs["tipo_movimiento"] == "EGRESO"]["monto"].sum() if not df_movs.empty else 0.0
-    egresos_606 = pd.to_numeric(df_consolidado_606["Total_Monto_Facturado"], errors="coerce").fillna(0.0).sum() if not df_consolidado_606.empty else 0.0
-    total_egresos = egresos_manuales + egresos_606
-    resultado_neto = total_ingresos - total_egresos
 
     st.divider()
-    st.subheader(f"Estado Consolidado de Ingresos y Egresos — {empresa_nombre_activa}")
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Total Ingresos (RD$)", f"{total_ingresos:,.2f}")
-    k2.metric("Egresos Formato 606 (RD$)", f"{egresos_606:,.2f}")
-    k3.metric("Total Egresos (RD$)", f"{total_egresos:,.2f}")
-    k4.metric("Resultado Neto (RD$)", f"{resultado_neto:,.2f}")
-
-    st.subheader("Acumulado de Gastos Clasificados según Categorías DGII (01 - 11)")
-    if not df_consolidado_606.empty:
-        df_consolidado_606["Total_Monto_Facturado"] = pd.to_numeric(df_consolidado_606["Total_Monto_Facturado"], errors="coerce").fillna(0.0)
-        df_consolidado_606["ITBIS_Facturado"] = pd.to_numeric(df_consolidado_606["ITBIS_Facturado"], errors="coerce").fillna(0.0)
-        df_consolidado_606["Categoria_DGII"] = df_consolidado_606["Tipo_Bienes_Servicios"].astype(str).map(TIPOS_BIENES_SERVICIOS_606).fillna("02 - Gastos por Trabajos, Suministros y Servicios")
-
-        df_acum_dgii = (
-            df_consolidado_606.groupby("Categoria_DGII", as_index=False)[["Total_Monto_Facturado", "ITBIS_Facturado"]]
-            .sum()
-            .rename(columns={"Total_Monto_Facturado": "Monto_Acumulado_RD", "ITBIS_Facturado": "ITBIS_Acumulado_RD"})
-        )
-        st.dataframe(df_acum_dgii, use_container_width=True, hide_index=True)
-
-        out_estado = io.BytesIO()
-        with pd.ExcelWriter(out_estado, engine="openpyxl") as writer:
-            pd.DataFrame([
-                {"Rubro": "Total Ingresos", "Monto_RD": total_ingresos},
-                {"Rubro": "Egresos Compras/Gastos 606", "Monto_RD": egresos_606},
-                {"Rubro": "Otros Egresos Registrados", "Monto_RD": egresos_manuales},
-                {"Rubro": "Total Egresos", "Monto_RD": total_egresos},
-                {"Rubro": "Resultado Neto", "Monto_RD": resultado_neto},
-            ]).to_excel(writer, sheet_name="Estado_Ingresos_Egresos", index=False)
-            df_acum_dgii.to_excel(writer, sheet_name="Gastos_Acumulados_DGII", index=False)
-            if not df_movs.empty:
-                df_movs.to_excel(writer, sheet_name="Detalle_Movimientos", index=False)
-
-        st.download_button(
-            "Descargar Estado de Ingresos y Egresos + Gastos DGII (.xlsx)",
-            data=out_estado.getvalue(),
-            file_name=f"Estado_Ingresos_Egresos_{empresa_rnc_activa}_{periodo_activo}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
+    st.subheader("Bóveda de Soportes Digitales Adjuntos (Abrir en Navegador / PDF / Office)")
+    df_soportes = get_soportes_empresa(empresa_rnc_activa)
+    if df_soportes.empty:
+        st.info("No hay soportes digitales adjuntos aún para esta empresa.")
     else:
-        st.info("No hay gastos registrados aún para acumular por categoría DGII.")
+        st.dataframe(df_soportes, use_container_width=True, hide_index=True)
+        sop_id_boveda = st.selectbox(
+            "Selecciona el ID del soporte para visualizarlo o descargarlo:",
+            df_soportes["id"].tolist(),
+            format_func=lambda x: f"ID #{x} — {df_soportes[df_soportes['id']==x]['referencia'].values[0]} ({df_soportes[df_soportes['id']==x]['nombre_archivo'].values[0]})"
+        )
+        det_boveda = get_soporte_detalle(int(sop_id_boveda))
+        if det_boveda:
+            nom_b, ext_b, mime_b, sha_b, txt_b, blob_b, fec_b = det_boveda
+            st.download_button(
+                label=f"Abrir / Descargar Soporte ({nom_b})",
+                data=blob_b,
+                file_name=nom_b,
+                mime=mime_b
+            )
+            if ext_b in (".jpg", ".jpeg", ".png", ".webp"):
+                st.image(blob_b, caption=nom_b, use_container_width=True)
+            elif ext_b == ".pdf":
+                b64_b = base64.b64encode(blob_b).decode("utf-8")
+                st.markdown(
+                    f'<iframe src="data:application/pdf;base64,{b64_b}" width="100%" height="550" type="application/pdf"></iframe>',
+                    unsafe_allow_html=True
+                )
+            else:
+                st.text_area("Texto transcrito del soporte:", value=txt_b, height=220)
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 5: CONSOLA CLÁSICA (INICIAR / DESCARGAR LOG / LIMPIAR LOG)
+# CONSOLA CLÁSICA (INICIAR / DESCARGAR LOG / LIMPIAR LOG)
 # ------------------------------------------------------------------------------
-with tab5:
-    st.subheader("Generador Clásico en Tiempo Real (index.html + generatorLine.js)")
+with tab_clasico:
+    st.subheader("Generador Clásico HTML/JS (Iniciar / Descargar log / Limpiar log)")
     html_path = os.path.join(BASE_DIR, "index.html")
     js_path = os.path.join(BASE_DIR, "generatorLine.js")
 
