@@ -1,75 +1,276 @@
+import os
+import sys
+import json
+import time
+import socket
+import hashlib
+import platform
+import threading
+import subprocess
+from datetime import datetime
+
 # ==============================================================================
-# MASTER ENTERPRISE REQUIREMENTS.TXT - SUITE UNIVERSAL ALL-IN-ONE
+# 1. CATÁLOGO MAESTRO DE COMPLEMENTOS UNIVERSALES BASA (MULTI-DISPOSITIVO)
 # ==============================================================================
+CATALOGO_BASA_UNIVERSAL = {
+    "interfaz_web_api": [
+        "streamlit>=1.38.0",
+        "fastapi>=0.115.0",
+        "uvicorn>=0.30.0",
+        "pydantic>=2.9.0",
+        "requests>=2.32.0",
+        "httpx>=0.27.0",
+        "python-dotenv>=1.0.1",
+    ],
+    "contabilidad_impuestos_datos": [
+        "pandas>=2.2.0",
+        "numpy>=1.26.4,<2.1.0",
+        "openpyxl>=3.1.5",
+        "xlsxwriter>=3.2.0",
+        "scipy>=1.13.0",
+        "polars>=1.7.0; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+        "statsmodels>=0.14.2; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+        "scikit-learn>=1.5.0; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+    ],
+    "auditoria_forense_criptografia": [
+        "cryptography>=43.0.0",
+        "exifread>=3.0.0",
+        "pypdf>=5.0.0",
+        "pdfplumber>=0.11.4",
+        "filetype>=1.2.0",
+        "pymupdf>=1.24.10; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+        "python-magic-bin>=0.4.14; sys_platform == 'win32'",
+        "python-magic>=0.4.27; sys_platform != 'win32' and platform_machine != 'aarch64'",
+    ],
+    "documentos_pdf_word_xml": [
+        "python-docx>=1.1.2",
+        "reportlab>=4.2.2",
+        "beautifulsoup4>=4.12.3",
+        "lxml>=5.3.0",
+        "markdown>=3.7",
+        "xhtml2pdf>=0.2.16",
+    ],
+    "imagenes_vision_ocr": [
+        "Pillow>=10.4.0",
+        "pytesseract>=0.3.13",
+        "rapidocr-onnxruntime>=1.3.24; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+        "opencv-python-headless>=4.10.0.84; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+        "scikit-image>=0.24.0; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+    ],
+    "audio_musica_midi": [
+        "mutagen>=1.47.0",
+        "mido>=1.3.2",
+        "pretty_midi>=0.2.10",
+        "pydub>=0.25.1",
+        "soundfile>=0.12.1; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'",
+        "librosa>=0.10.2; platform_machine == 'x86_64' or platform_machine == 'AMD64'",
+    ],
+    "video_multimedia": [
+        "moviepy>=1.0.3",
+        "imageio>=2.35.1",
+        "imageio-ffmpeg>=0.5.1",
+    ],
+    "texto_nlp_busqueda": [
+        "rapidfuzz>=3.9.7",
+        "chardet>=5.2.0",
+        "nltk>=3.9.1",
+    ],
+    "bases_datos_sql": [
+        "sqlalchemy>=2.0.35",
+        "pg8000>=1.31.2",
+        "pymysql>=1.1.1",
+        "psycopg2-binary>=2.9.9; platform_machine == 'x86_64' or platform_machine == 'AMD64'",
+        "pyodbc>=5.1.0; sys_platform == 'win32'",
+    ],
+    "graficos_dashboards": [
+        "plotly>=5.24.0",
+        "matplotlib>=3.9.2",
+    ],
+}
 
-# 1. INTERFAZ WEB, APIS Y DESARROLLO ENTERPRISE
-streamlit>=1.38.0
-fastapi>=0.115.0
-uvicorn>=0.30.0
-pydantic>=2.9.0
-requests>=2.32.0
-httpx>=0.27.0
-python-dotenv>=1.0.1
+ARCHIVO_REQ = "requirements.txt"
+ARCHIVO_ESTADO = "basa_complementos_estado.json"
+INTERVALO_MONITOREO_SEG = 900  # 15 minutos exactos (15 * 60)
 
-# 2. CONTABILIDAD, IMPUESTOS, FINANZAS Y PROCESAMIENTO DE DATOS MASIVOS
-pandas>=2.2.0
-numpy>=1.26.4,<2.1.0
-polars>=1.7.0
-openpyxl>=3.1.5
-xlsxwriter>=3.2.0
-scipy>=1.13.0
-statsmodels>=0.14.2
-scikit-learn>=1.5.0
 
-# 3. AUDITORÍA FORENSE DIGITAL, CRIPTOGRAFÍA Y METADATOS
-cryptography>=43.0.0
-exifread>=3.0.0
-pypdf>=5.0.0
-pymupdf>=1.24.10
-pdfplumber>=0.11.4
-python-magic-bin>=0.4.14; sys_platform == 'win32'
-python-magic>=0.4.27; sys_platform != 'win32'
+# ==============================================================================
+# 2. MOTOR AUTÓNOMO DE AUTO-INSTALACIÓN Y ACTUALIZACIÓN (CADA 15 MINUTOS)
+# ==============================================================================
+def construir_lista_plana(extras=None):
+    paquetes = []
+    for grupo in CATALOGO_BASA_UNIVERSAL.values():
+        paquetes.extend(grupo)
+    if extras:
+        paquetes.extend(extras)
+    # Eliminar duplicados preservando orden
+    vistos = set()
+    unicos = []
+    for p in paquetes:
+        clave = p.strip()
+        if clave and clave not in vistos:
+            vistos.add(clave)
+            unicos.append(clave)
+    return unicos
 
-# 4. GENERACIÓN Y MANIPULACIÓN DE DOCUMENTOS (PDF, WORD, MARKDOWN, HTML)
-python-docx>=1.1.2
-reportlab>=4.2.2
-weasyprint>=62.3
-beautifulsoup4>=4.12.3
-lxml>=5.3.0
-markdown>=3.7
 
-# 5. PROCESAMIENTO DE IMÁGENES (JPG/PNG/TIFF) Y OCR AVANZADO
-Pillow>=10.4.0
-opencv-python-headless>=4.10.0.84
-rapidocr-onnxruntime>=1.3.24
-pytesseract>=0.3.13
-scikit-image>=0.24.0
+def cargar_estado():
+    if os.path.exists(ARCHIVO_ESTADO):
+        try:
+            with open(ARCHIVO_ESTADO, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "ultima_sincronizacion": "Pendiente",
+        "ciclos_completados": 0,
+        "complementos_dinamicos": [],
+        "historial": [],
+    }
 
-# 6. AUDIO, MÚSICA Y PROCESAMIENTO ACÚSTICO
-librosa>=0.10.2
-soundfile>=0.12.1
-pydub>=0.25.1
-mutagen>=1.47.0
-mido>=1.3.2
-pretty_midi>=0.2.10
 
-# 7. VIDEO Y MULTIMEDIA
-moviepy>=1.0.3
-imageio>=2.35.1
-imageio-ffmpeg>=0.5.1
+def guardar_estado(estado):
+    with open(ARCHIVO_ESTADO, "w", encoding="utf-8") as f:
+        json.dump(estado, f, indent=2, ensure_ascii=False)
 
-# 8. TEXTO, NLP, BÚSQUEDA Y ANÁLISIS SEMÁNTICO
-nltk>=3.9.1
-spacy>=3.7.6
-rapidfuzz>=3.9.7
-chardet>=5.2.0
 
-# 9. BASES DE DATOS Y CONECTORES ENTERPRISE
-sqlalchemy>=2.0.35
-psycopg2-binary>=2.9.9
-pymysql>=1.1.1
+def sincronizar_y_actualizar_entorno(forzar_upgrade=True):
+    """Genera/actualiza requirements.txt y ejecuta pip de forma autónoma."""
+    estado = cargar_estado()
+    extras = estado.get("complementos_dinamicos", [])
+    lista_maestra = construir_lista_plana(extras)
 
-# 10. VISUALIZACIÓN DE DATOS Y REPORTES EJECUTIVOS
-plotly>=5.24.0
-matplotlib>=3.9.2
-seaborn>=0.13.2
+    # Escribir requirements.txt maestro actualizado automáticamente
+    with open(ARCHIVO_REQ, "w", encoding="utf-8") as f:
+        f.write("# BASA COMPLEMENTOS UNIVERSAL - GENERADO Y MANTENIDO AUTÓNOMAMENTE\n")
+        f.write(f"# Última actualización: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+        for item in lista_maestra:
+            f.write(f"{item}\n")
+
+    # Ejecutar actualización silenciosa y segura vía pip
+    cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+    if forzar_upgrade:
+        cmd.append("--upgrade")
+    cmd.extend(["-r", ARCHIVO_REQ])
+
+    exito = True
+    detalle = "Todos los complementos verificados y actualizados 100/100."
+    try:
+        resultado = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if resultado.returncode != 0:
+            exito = False
+            detalle = f"Aviso en actualización parcial: {resultado.stderr[-250:]}"
+    except Exception as e:
+        exito = False
+        detalle = f"Error ejecutando motor pip: {str(e)}"
+
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    estado["ultima_sincronizacion"] = ahora
+    estado["ciclos_completados"] = estado.get("ciclos_completados", 0) + 1
+    estado["historial"].insert(0, {"fecha": ahora, "ok": exito, "detalle": detalle})
+    estado["historial"] = estado["historial"][:25]  # Conservar últimos 25 ciclos
+    guardar_estado(estado)
+    return exito, detalle
+
+
+def demonio_monitoreo_15_min():
+    """Hilo autónomo en segundo plano que vigila y actualiza cada 15 minutos."""
+    while True:
+        sincronizar_y_actualizar_entorno(forzar_upgrade=True)
+        time.sleep(INTERVALO_MONITOREO_SEG)
+
+
+def iniciar_demonio_segundo_plano():
+    hilo_existente = any(t.name == "BasaAutoUpdater15Min" for t in threading.enumerate())
+    if not hilo_existente:
+        hilo = threading.Thread(target=demonio_monitoreo_15_min, name="BasaAutoUpdater15Min", daemon=True)
+        hilo.start()
+
+
+# ==============================================================================
+# 3. INTERFAZ ADAPTATIVA (MÓVIL / TABLET / LAPTOP) Y SUITE OPERATIVA
+# ==============================================================================
+def ejecutar_interfaz_streamlit():
+    import io
+    import streamlit as st
+    import pandas as pd
+    from PIL import Image
+    import exifread
+    import pypdf
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.pagesizes import letter
+    import mutagen
+
+    iniciar_demonio_segundo_plano()
+
+    st.set_page_config(
+        page_title="Basa Complementos Universal",
+        page_icon="🛡️",
+        layout="wide",
+        initial_sidebar_state="auto",
+    )
+
+    st.markdown(
+        """
+        <style>
+        .stButton > button {
+            width: 100%;
+            min-height: 48px;
+            border-radius: 10px;
+            font-weight: 600;
+            font-size: 16px;
+        }
+        input, select, textarea { font-size: 16px !important; }
+        [data-testid="stDataFrame"] { width: 100%; overflow-x: auto; }
+        @media (max-width: 768px) {
+            .block-container { padding: 1.2rem 0.8rem !important; }
+            h1 { font-size: 1.5rem !important; }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    estado = cargar_estado()
+
+    with st.sidebar:
+        st.title("🛡️ Basa Complementos Universal")
+        st.caption(f"Equipo: {platform.system()} ({platform.machine()})")
+        st.success(f"Auto-Sync 15m: Activo (Ciclos: {estado.get('ciclos_completados', 0)})")
+        st.caption(f"Último chequeo: {estado.get('ultima_sincronizacion')}")
+
+        modulo = st.radio(
+            "Módulo Activo:",
+            [
+                "🔄 Monitor Autónomo 15-Min y Catálogo",
+                "📊 Contabilidad e Impuestos",
+                "🕵️ Auditoría Forense Digital",
+                "🎵 Audio y Música",
+                "🎬 Video y Multimedia",
+                "🖼️ Imágenes (JPG/PNG) y OCR",
+                "📄 Generador PDF y Documentos",
+            ],
+        )
+
+    st.title(modulo)
+    st.divider()
+
+    # MÓDULO 0: MONITOR AUTÓNOMO Y REGISTRO DINÁMICO DE NUEVOS COMPLEMENTOS
+    if modulo == "🔄 Monitor Autónomo 15-Min y Catálogo":
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Intervalo Autónomo", "Cada 15 Minutos")
+        c2.metric("Ciclos Ejecutados", estado.get("ciclos_completados", 0))
+        c3.metric("Total Complementos", len(construir_lista_plana(estado.get("complementos_dinamicos", []))))
+
+        col_btn1, col_btn2 = st.columns(2)
+        with col_btn1:
+            if st.button("⚡ Ejecutar Actualización Inmediata Ahora"):
+                with st.spinner("Sincronizando e instalando complementos en todo el ecosistema..."):
+                    ok, msg = sincronizar_y_actualizar_entorno(forzar_upgrade=True)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.warning(msg)
+                    st.rerun()
+
+        with col_btn2:
+            if os.path.exists(ARCHIVO_REQ):
