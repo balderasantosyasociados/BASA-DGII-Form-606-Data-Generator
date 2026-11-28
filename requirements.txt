@@ -1,14 +1,75 @@
-streamlit>=1.36.0
-pandas>=2.0.0
-openpyxl>=3.1.2
-pypdf>=4.0.0
-python-docx>=1.1.0
-Pillow>=10.0.0
-rapidocr-onnxruntime>=1.3.0
-streamlit
-pandas
-openpyxl
-pypdf
-python-docx
-Pillow
-rapidocr-onnxruntime
+# ==============================================================================
+# MASTER ENTERPRISE REQUIREMENTS.TXT - SUITE UNIVERSAL ALL-IN-ONE
+# ==============================================================================
+
+# 1. INTERFAZ WEB, APIS Y DESARROLLO ENTERPRISE
+streamlit>=1.38.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.9.0
+requests>=2.32.0
+httpx>=0.27.0
+python-dotenv>=1.0.1
+
+# 2. CONTABILIDAD, IMPUESTOS, FINANZAS Y PROCESAMIENTO DE DATOS MASIVOS
+pandas>=2.2.0
+numpy>=1.26.4,<2.1.0
+polars>=1.7.0
+openpyxl>=3.1.5
+xlsxwriter>=3.2.0
+scipy>=1.13.0
+statsmodels>=0.14.2
+scikit-learn>=1.5.0
+
+# 3. AUDITORÍA FORENSE DIGITAL, CRIPTOGRAFÍA Y METADATOS
+cryptography>=43.0.0
+exifread>=3.0.0
+pypdf>=5.0.0
+pymupdf>=1.24.10
+pdfplumber>=0.11.4
+python-magic-bin>=0.4.14; sys_platform == 'win32'
+python-magic>=0.4.27; sys_platform != 'win32'
+
+# 4. GENERACIÓN Y MANIPULACIÓN DE DOCUMENTOS (PDF, WORD, MARKDOWN, HTML)
+python-docx>=1.1.2
+reportlab>=4.2.2
+weasyprint>=62.3
+beautifulsoup4>=4.12.3
+lxml>=5.3.0
+markdown>=3.7
+
+# 5. PROCESAMIENTO DE IMÁGENES (JPG/PNG/TIFF) Y OCR AVANZADO
+Pillow>=10.4.0
+opencv-python-headless>=4.10.0.84
+rapidocr-onnxruntime>=1.3.24
+pytesseract>=0.3.13
+scikit-image>=0.24.0
+
+# 6. AUDIO, MÚSICA Y PROCESAMIENTO ACÚSTICO
+librosa>=0.10.2
+soundfile>=0.12.1
+pydub>=0.25.1
+mutagen>=1.47.0
+mido>=1.3.2
+pretty_midi>=0.2.10
+
+# 7. VIDEO Y MULTIMEDIA
+moviepy>=1.0.3
+imageio>=2.35.1
+imageio-ffmpeg>=0.5.1
+
+# 8. TEXTO, NLP, BÚSQUEDA Y ANÁLISIS SEMÁNTICO
+nltk>=3.9.1
+spacy>=3.7.6
+rapidfuzz>=3.9.7
+chardet>=5.2.0
+
+# 9. BASES DE DATOS Y CONECTORES ENTERPRISE
+sqlalchemy>=2.0.35
+psycopg2-binary>=2.9.9
+pymysql>=1.1.1
+
+# 10. VISUALIZACIÓN DE DATOS Y REPORTES EJECUTIVOS
+plotly>=5.24.0
+matplotlib>=3.9.2
+seaborn>=0.13.2
