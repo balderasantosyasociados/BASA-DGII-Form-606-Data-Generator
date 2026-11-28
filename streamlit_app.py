@@ -7,7 +7,6 @@ import hashlib
 from datetime import datetime
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
 # --- IMPORTACIONES SEGURAS DE MOTORES DOCUMENTALES ---
 try:
@@ -1598,4 +1597,4 @@ with tab_clasico:
                 "<script src='generatorLine.js'></script>",
                 f"<script>{js_content}</script>"
             )
-        components.html(html_content, height=700, scrolling=True)
+        st.iframe(html_content, height=700)
