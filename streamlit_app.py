@@ -1,15 +1,40 @@
 import os
+import re
+import io
+import json
+import sqlite3
 import hashlib
+from datetime import datetime
+import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+# Motores opcionales de lectura multiformato
+try:
+    from pypdf import PdfReader
+except Exception:
+    PdfReader = None
+
+try:
+    import docx
+except Exception:
+    docx = None
+
+try:
+    from PIL import Image
+    from rapidocr_onnxruntime import RapidOCR
+    ocr_engine = RapidOCR()
+except Exception:
+    Image = None
+    ocr_engine = None
+
 st.set_page_config(
-    page_title="BASA DGII Form 606 Data Generator",
+    page_title="BASA DGII Form 606 Enterprise",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# Estilo limpio en modo claro (fondo blanco/gris suave, texto oscuro) y ajuste de pantalla completa
+# --- ESTILO MODO CLARO (FONDO BLANCO / GRIS SUAVE Y TEXTO OSCURO) ---
 st.markdown("""
 <style>
     .stApp {
@@ -21,22 +46,79 @@ st.markdown("""
         color: #111827;
     }
     .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 1rem;
+        padding-top: 1.4rem;
+        padding-bottom: 1.5rem;
         max-width: 100%;
+    }
+    div[data-testid="stMetric"] {
+        background-color: #F9FAFB;
+        border: 1px solid #E5E7EB;
+        padding: 12px;
+        border-radius: 8px;
     }
 </style>
 """, unsafe_allow_html=True)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "basa_606_enterprise.db")
 
-# --- GESTIÓN DE CREDENCIALES MASTER CON ST.SECRETS ---
+# --- CATÁLOGOS OFICIALES DGII FORMATO 606 ---
+TIPOS_BIENES_SERVICIOS_606 = {
+    "01": "01 - Gastos de Personal",
+    "02": "02 - Gastos por Trabajos, Suministros y Servicios",
+    "03": "03 - Arrendamientos",
+    "04": "04 - Gastos de Activos Fijos",
+    "05": "05 - Gastos de Representación",
+    "06": "06 - Otras Deducciones Admitidas",
+    "07": "07 - Gastos Financieros",
+    "08": "08 - Gastos Extraordinarios",
+    "09": "09 - Compras y Gastos que formarán parte del Costo de Venta",
+    "10": "10 - Adquisiciones de Activos",
+    "11": "11 - Gastos de Seguros",
+}
+
+FORMAS_PAGO_606 = {
+    "01": "01 - Efectivo",
+    "02": "02 - Cheques/Transferencias/Depósito",
+    "03": "03 - Tarjeta Crédito/Débito",
+    "04": "04 - Compra a Crédito",
+    "05": "05 - Permuta",
+    "06": "06 - Nota de Crédito",
+    "07": "07 - Mixto",
+}
+
+COLUMNAS_MATRIZ_606 = [
+    "RNC_Cedula",
+    "Tipo_Id",
+    "Tipo_Bienes_Servicios",
+    "NCF",
+    "NCF_Modificado",
+    "Fecha_Comprobante",
+    "Fecha_Pago",
+    "Monto_Facturado_Servicios",
+    "Monto_Facturado_Bienes",
+    "Total_Monto_Facturado",
+    "ITBIS_Facturado",
+    "ITBIS_Retenido",
+    "ITBIS_Sujeto_Proporcionalidad",
+    "ITBIS_Llevado_al_Costo",
+    "ITBIS_por_Adelantar",
+    "ITBIS_Percibido_Compras",
+    "Tipo_Retencion_ISR",
+    "Monto_Retencion_Renta",
+    "ISR_Percibido_Compras",
+    "Impuesto_Selectivo_Consumo",
+    "Otros_Impuestos_Tasas",
+    "Monto_Propina_Legal",
+    "Forma_Pago",
+    "Archivo_Origen",
+]
+
+# --- SEGURIDAD MASTER CON ST.SECRETS ---
 def hash_text(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
 def init_master_credentials():
-    # Lee desde st.secrets["master_auth"] si está configurado en Streamlit Cloud;
-    # si aún no se configura, usa valores iniciales seguros de respaldo.
     auth_secrets = st.secrets.get("master_auth", {})
     default_user = str(auth_secrets.get("username", "master")).strip()
     default_pass = str(auth_secrets.get("password", "BASA2026")).strip()
@@ -54,9 +136,461 @@ init_master_credentials()
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
-# --- PANTALLA DE ACCESO MASTER ---
+# --- BASE DE DATOS MULTIEMPRESA E HISTÓRICO ---
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS empresas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rnc TEXT UNIQUE NOT NULL,
+            razon_social TEXT NOT NULL,
+            actividad TEXT DEFAULT '',
+            creado_en TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS historico_606 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_rnc TEXT NOT NULL,
+            periodo TEXT NOT NULL,
+            tipo_registro TEXT NOT NULL,
+            etiqueta TEXT NOT NULL,
+            total_registros INTEGER NOT NULL,
+            total_facturado REAL NOT NULL,
+            total_itbis REAL NOT NULL,
+            datos_json TEXT NOT NULL,
+            guardado_en TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ingresos_egresos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_rnc TEXT NOT NULL,
+            periodo TEXT NOT NULL,
+            tipo_movimiento TEXT NOT NULL,
+            concepto TEXT NOT NULL,
+            categoria_dgii TEXT NOT NULL,
+            monto REAL NOT NULL,
+            itbis REAL NOT NULL,
+            fecha TEXT NOT NULL,
+            referencia TEXT DEFAULT ''
+        )
+    """)
+    # Empresa base inicial para arranque inmediato
+    cur.execute("SELECT COUNT(*) FROM empresas")
+    if cur.fetchone()[0] == 0:
+        cur.execute(
+            "INSERT INTO empresas (rnc, razon_social, actividad, creado_en) VALUES (?, ?, ?, ?)",
+            ("133378711", "BALDERA SANTOS Y ASOCIADOS, SRL", "Contabilidad, Auditoría y Consultoría Fiscal", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def get_empresas():
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query("SELECT id, rnc, razon_social, actividad, creado_en FROM empresas ORDER BY razon_social", conn)
+    conn.close()
+    return df
+
+def add_empresa(rnc: str, razon_social: str, actividad: str):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO empresas (rnc, razon_social, actividad, creado_en) VALUES (?, ?, ?, ?)",
+        (re.sub(r"\D", "", rnc), razon_social.strip().upper(), actividad.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    conn.commit()
+    conn.close()
+
+def save_historico_lote(empresa_rnc: str, periodo: str, tipo_registro: str, etiqueta: str, df: pd.DataFrame):
+    df_clean = df.fillna("")
+    total_fact = pd.to_numeric(df_clean["Total_Monto_Facturado"], errors="coerce").fillna(0).sum()
+    total_itbis = pd.to_numeric(df_clean["ITBIS_Facturado"], errors="coerce").fillna(0).sum()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO historico_606 (
+            empresa_rnc, periodo, tipo_registro, etiqueta,
+            total_registros, total_facturado, total_itbis, datos_json, guardado_en
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        empresa_rnc,
+        periodo,
+        tipo_registro,
+        etiqueta,
+        len(df_clean),
+        float(total_fact),
+        float(total_itbis),
+        df_clean.to_json(orient="records", force_ascii=False),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    conn.commit()
+    conn.close()
+
+def update_historico_lote(lote_id: int, etiqueta: str, df: pd.DataFrame):
+    df_clean = df.fillna("")
+    total_fact = pd.to_numeric(df_clean["Total_Monto_Facturado"], errors="coerce").fillna(0).sum()
+    total_itbis = pd.to_numeric(df_clean["ITBIS_Facturado"], errors="coerce").fillna(0).sum()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        UPDATE historico_606
+        SET etiqueta = ?, total_registros = ?, total_facturado = ?, total_itbis = ?, datos_json = ?, guardado_en = ?
+        WHERE id = ?
+    """, (
+        etiqueta,
+        len(df_clean),
+        float(total_fact),
+        float(total_itbis),
+        df_clean.to_json(orient="records", force_ascii=False),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        lote_id
+    ))
+    conn.commit()
+    conn.close()
+
+def delete_historico_lote(lote_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM historico_606 WHERE id = ?", (lote_id,))
+    conn.commit()
+    conn.close()
+
+def get_historico_empresa(empresa_rnc: str):
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query(
+        "SELECT id, periodo, tipo_registro, etiqueta, total_registros, total_facturado, total_itbis, datos_json, guardado_en FROM historico_606 WHERE empresa_rnc = ? ORDER BY periodo DESC, id DESC",
+        conn,
+        params=(empresa_rnc,)
+    )
+    conn.close()
+    return df
+
+# --- EXTRACCIÓN MULTIFORMATO (PDF, JPG, PNG, EXCEL, WORD, CSV, TXT DGII) ---
+def empty_row(origen="Manual"):
+    return {
+        "RNC_Cedula": "",
+        "Tipo_Id": "1",
+        "Tipo_Bienes_Servicios": "02",
+        "NCF": "",
+        "NCF_Modificado": "",
+        "Fecha_Comprobante": datetime.now().strftime("%Y%m%d"),
+        "Fecha_Pago": datetime.now().strftime("%Y%m%d"),
+        "Monto_Facturado_Servicios": 0.0,
+        "Monto_Facturado_Bienes": 0.0,
+        "Total_Monto_Facturado": 0.0,
+        "ITBIS_Facturado": 0.0,
+        "ITBIS_Retenido": 0.0,
+        "ITBIS_Sujeto_Proporcionalidad": 0.0,
+        "ITBIS_Llevado_al_Costo": 0.0,
+        "ITBIS_por_Adelantar": 0.0,
+        "ITBIS_Percibido_Compras": 0.0,
+        "Tipo_Retencion_ISR": "",
+        "Monto_Retencion_Renta": 0.0,
+        "ISR_Percibido_Compras": 0.0,
+        "Impuesto_Selectivo_Consumo": 0.0,
+        "Otros_Impuestos_Tasas": 0.0,
+        "Monto_Propina_Legal": 0.0,
+        "Forma_Pago": "02",
+        "Archivo_Origen": origen,
+    }
+
+def parse_text_to_606_rows(text: str, filename: str) -> list:
+    rows = []
+    # 1. Detectar si es un TXT oficial DGII delimitado por |
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    pipe_lines = [ln for ln in lines if ln.count("|") >= 10]
+    if pipe_lines:
+        for ln in pipe_lines:
+            if ln.startswith("606|"):
+                continue  # Cabecera DGII
+            parts = ln.split("|")
+            r = empty_row(filename)
+            keys = COLUMNAS_MATRIZ_606[:-1]
+            for idx, k in enumerate(keys):
+                if idx < len(parts):
+                    val = parts[idx].strip()
+                    if k.startswith("Monto_") or k.startswith("Total_") or k.startswith("ITBIS_") or k.startswith("ISR_") or k.startswith("Impuesto_") or k.startswith("Otros_"):
+                        try:
+                            r[k] = float(val) if val else 0.0
+                        except ValueError:
+                            r[k] = 0.0
+                    else:
+                        r[k] = val
+            if r["Total_Monto_Facturado"] == 0.0:
+                r["Total_Monto_Facturado"] = round(r["Monto_Facturado_Servicios"] + r["Monto_Facturado_Bienes"], 2)
+            if r["ITBIS_por_Adelantar"] == 0.0 and r["ITBIS_Facturado"] > 0:
+                r["ITBIS_por_Adelantar"] = r["ITBIS_Facturado"]
+            rows.append(r)
+        if rows:
+            return rows
+
+    # 2. Extracción inteligente desde texto no estructurado (PDF, Word, OCR JPG/PNG)
+    rnc_matches = re.findall(r"\b(\d{9}|\d{11})\b", text)
+    ncf_matches = re.findall(r"\b([BE]\d{10}|[BE]\d{12})\b", text.upper())
+    date_matches = re.findall(r"\b(20\d{2}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]20\d{2}|20\d{6})\b", text)
+    money_matches = re.findall(r"(?:RD\$|\$)?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{2})|\d+\.\d{2})", text)
+
+    amounts = []
+    for m in money_matches:
+        try:
+            amounts.append(float(m.replace(",", "")))
+        except ValueError:
+            pass
+
+    r = empty_row(filename)
+    if rnc_matches:
+        r["RNC_Cedula"] = rnc_matches[0]
+        r["Tipo_Id"] = "1" if len(rnc_matches[0]) == 9 else "2"
+    if ncf_matches:
+        r["NCF"] = ncf_matches[0]
+    if date_matches:
+        raw_d = re.sub(r"\D", "", date_matches[0])
+        if len(raw_d) == 8:
+            if raw_d.startswith("20"):
+                r["Fecha_Comprobante"] = raw_d
+            else:
+                r["Fecha_Comprobante"] = raw_d[4:8] + raw_d[2:4] + raw_d[0:2]
+            r["Fecha_Pago"] = r["Fecha_Comprobante"]
+
+    if amounts:
+        amounts_sorted = sorted(set(amounts), reverse=True)
+        total_val = amounts_sorted[0]
+        itbis_val = 0.0
+        for candidate in amounts_sorted[1:]:
+            if abs(candidate - round(total_val * 0.18, 2)) <= max(2.0, total_val * 0.03):
+                itbis_val = candidate
+                break
+            if abs((total_val - candidate) * 0.18 - candidate) <= max(2.0, total_val * 0.03):
+                itbis_val = candidate
+                total_val = round(total_val - candidate, 2)
+                break
+        r["Monto_Facturado_Servicios"] = total_val
+        r["Total_Monto_Facturado"] = total_val
+        r["ITBIS_Facturado"] = itbis_val
+        r["ITBIS_por_Adelantar"] = itbis_val
+
+    rows.append(r)
+    return rows
+
+def process_uploaded_files(uploaded_files) -> pd.DataFrame:
+    all_rows = []
+    for f in uploaded_files:
+        fname = f.name
+        ext = os.path.splitext(fname)[1].lower()
+        raw_bytes = f.read()
+
+        if ext in [".xlsx", ".xls"]:
+            df_in = pd.read_excel(io.BytesIO(raw_bytes))
+            for _, row_in in df_in.iterrows():
+                r = empty_row(fname)
+                for col in df_in.columns:
+                    c_norm = str(col).strip().lower()
+                    val = row_in[col]
+                    if pd.isna(val):
+                        continue
+                    if "rnc" in c_norm or "cedula" in c_norm:
+                        r["RNC_Cedula"] = re.sub(r"\D", "", str(val))
+                        r["Tipo_Id"] = "1" if len(r["RNC_Cedula"]) == 9 else "2"
+                    elif "ncf" in c_norm and "mod" not in c_norm:
+                        r["NCF"] = str(val).strip().upper()
+                    elif "mod" in c_norm:
+                        r["NCF_Modificado"] = str(val).strip().upper()
+                    elif "fecha" in c_norm and "pago" not in c_norm:
+                        r["Fecha_Comprobante"] = re.sub(r"\D", "", str(val))[:8]
+                    elif "pago" in c_norm and "fecha" in c_norm:
+                        r["Fecha_Pago"] = re.sub(r"\D", "", str(val))[:8]
+                    elif "servicio" in c_norm:
+                        r["Monto_Facturado_Servicios"] = float(val)
+                    elif "bien" in c_norm and "tipo" not in c_norm:
+                        r["Monto_Facturado_Bienes"] = float(val)
+                    elif "total" in c_norm or "monto" in c_norm:
+                        r["Total_Monto_Facturado"] = float(val)
+                    elif "itbis" in c_norm and "ret" not in c_norm:
+                        r["ITBIS_Facturado"] = float(val)
+                        r["ITBIS_por_Adelantar"] = float(val)
+                    elif "reten" in c_norm and "itbis" in c_norm:
+                        r["ITBIS_Retenido"] = float(val)
+                    elif "tipo" in c_norm and ("bien" in c_norm or "gasto" in c_norm):
+                        r["Tipo_Bienes_Servicios"] = str(val).strip().zfill(2)[:2]
+                if r["Total_Monto_Facturado"] == 0.0:
+                    r["Total_Monto_Facturado"] = round(r["Monto_Facturado_Servicios"] + r["Monto_Facturado_Bienes"], 2)
+                if r["Monto_Facturado_Servicios"] == 0.0 and r["Monto_Facturado_Bienes"] == 0.0 and r["Total_Monto_Facturado"] > 0:
+                    r["Monto_Facturado_Servicios"] = r["Total_Monto_Facturado"]
+                all_rows.append(r)
+
+        elif ext in [".csv"]:
+            text_csv = raw_bytes.decode("utf-8", errors="ignore")
+            all_rows.extend(parse_text_to_606_rows(text_csv, fname))
+
+        elif ext in [".txt"]:
+            text_txt = raw_bytes.decode("utf-8", errors="ignore")
+            all_rows.extend(parse_text_to_606_rows(text_txt, fname))
+
+        elif ext == ".pdf":
+            extracted_text = ""
+            if PdfReader is not None:
+                reader = PdfReader(io.BytesIO(raw_bytes))
+                for page in reader.pages:
+                    extracted_text += (page.extract_text() or "") + "\n"
+            all_rows.extend(parse_text_to_606_rows(extracted_text, fname))
+
+        elif ext in [".docx", ".doc"]:
+            extracted_text = ""
+            if docx is not None and ext == ".docx":
+                document = docx.Document(io.BytesIO(raw_bytes))
+                extracted_text = "\n".join([p.text for p in document.paragraphs])
+                for table in document.tables:
+                    for trow in table.rows:
+                        extracted_text += "\n" + " | ".join([c.text.strip() for c in trow.cells])
+            else:
+                extracted_text = raw_bytes.decode("utf-8", errors="ignore")
+            all_rows.extend(parse_text_to_606_rows(extracted_text, fname))
+
+        elif ext in [".jpg", ".jpeg", ".png", ".webp"]:
+            extracted_text = ""
+            if ocr_engine is not None and Image is not None:
+                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                result, _ = ocr_engine(img)
+                if result:
+                    extracted_text = "\n".join([line[1] for line in result])
+            all_rows.extend(parse_text_to_606_rows(extracted_text, fname))
+
+    if not all_rows:
+        return pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
+    return pd.DataFrame(all_rows, columns=COLUMNAS_MATRIZ_606)
+
+# --- VALIDADOR DGII Y REPORTE DE INCIDENCIAS ---
+def validar_matriz_606(df: pd.DataFrame) -> pd.DataFrame:
+    incidencias = []
+    if df.empty:
+        return pd.DataFrame(columns=["Fila", "Archivo_Origen", "Campo", "Severidad", "Detalle_Error"])
+
+    for idx, row in df.iterrows():
+        fila_num = idx + 1
+        origen = str(row.get("Archivo_Origen", ""))
+        rnc = re.sub(r"\D", "", str(row.get("RNC_Cedula", "")))
+        ncf = str(row.get("NCF", "")).strip().upper()
+        fecha = re.sub(r"\D", "", str(row.get("Fecha_Comprobante", "")))
+        tipo_bs = str(row.get("Tipo_Bienes_Servicios", "")).strip()
+        total = pd.to_numeric(row.get("Total_Monto_Facturado", 0), errors="coerce") or 0.0
+        itbis = pd.to_numeric(row.get("ITBIS_Facturado", 0), errors="coerce") or 0.0
+
+        if len(rnc) not in (9, 11):
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "RNC_Cedula",
+                "Severidad": "CRÍTICO",
+                "Detalle_Error": f"RNC/Cédula '{rnc}' inválido (debe tener 9 u 11 dígitos)."
+            })
+
+        if not re.match(r"^(B01|B02|B11|B13|B14|B15|E31|E32|E41|E43|E44|E45)\d{8,10}$", ncf):
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "NCF",
+                "Severidad": "CRÍTICO",
+                "Detalle_Error": f"NCF '{ncf}' no cumple estructura válida DGII (ej. B0100000001 o E310000000001)."
+            })
+
+        if len(fecha) != 8 or not fecha.startswith("20"):
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "Fecha_Comprobante",
+                "Severidad": "CRÍTICO",
+                "Detalle_Error": f"Fecha '{fecha}' inválida (debe ser AAAAMMDD, ej. 20261128)."
+            })
+
+        if tipo_bs not in TIPOS_BIENES_SERVICIOS_606:
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "Tipo_Bienes_Servicios",
+                "Severidad": "ALERTA",
+                "Detalle_Error": f"Código '{tipo_bs}' fuera de catálogo DGII (01 al 11)."
+            })
+
+        if total <= 0:
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "Total_Monto_Facturado",
+                "Severidad": "CRÍTICO",
+                "Detalle_Error": "El monto facturado es 0.00; requiere revisión o captura manual."
+            })
+
+        if itbis > round(total * 0.185, 2) and total > 0:
+            incidencias.append({
+                "Fila": fila_num,
+                "Archivo_Origen": origen,
+                "Campo": "ITBIS_Facturado",
+                "Severidad": "ALERTA",
+                "Detalle_Error": f"ITBIS ({itbis:,.2f}) supera el 18% del monto facturado ({total:,.2f})."
+            })
+
+    return pd.DataFrame(incidencias)
+
+# --- GENERACIÓN DE TXT OFICIAL DGII Y MATRIZ EXCEL (.XLSX) ---
+def generar_txt_dgii_606(empresa_rnc: str, periodo: str, df: pd.DataFrame) -> str:
+    rnc_clean = re.sub(r"\D", "", empresa_rnc)
+    periodo_clean = re.sub(r"\D", "", periodo)[:6]
+    header = f"606|{rnc_clean}|{periodo_clean}|{len(df)}"
+    lines = [header]
+    cols_dgii = COLUMNAS_MATRIZ_606[:-1]
+    for _, row in df.iterrows():
+        vals = []
+        for c in cols_dgii:
+            v = row.get(c, "")
+            if pd.isna(v):
+                v = ""
+            if c.startswith("Monto_") or c.startswith("Total_") or c.startswith("ITBIS_") or c.startswith("ISR_") or c.startswith("Impuesto_") or c.startswith("Otros_"):
+                num = pd.to_numeric(v, errors="coerce")
+                vals.append(f"{0.0 if pd.isna(num) else num:.2f}")
+            else:
+                vals.append(str(v).strip())
+        lines.append("|".join(vals))
+    return "\n".join(lines)
+
+def generar_excel_matriz_606(empresa_rnc: str, razon_social: str, periodo: str, df: pd.DataFrame, df_incidencias: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        # Hoja 1: Matriz Oficial 606
+        df_export = df.copy()
+        df_export.insert(0, "Empresa_RNC", empresa_rnc)
+        df_export.insert(1, "Empresa_Nombre", razon_social)
+        df_export.insert(2, "Periodo_Fiscal", periodo)
+        df_export.to_excel(writer, sheet_name="Matriz_DGII_606", index=False)
+
+        # Hoja 2: Resumen Acumulado de Gastos por Categoría DGII
+        df_calc = df.copy()
+        df_calc["Total_Monto_Facturado"] = pd.to_numeric(df_calc["Total_Monto_Facturado"], errors="coerce").fillna(0.0)
+        df_calc["ITBIS_Facturado"] = pd.to_numeric(df_calc["ITBIS_Facturado"], errors="coerce").fillna(0.0)
+        df_calc["Concepto_DGII"] = df_calc["Tipo_Bienes_Servicios"].astype(str).map(TIPOS_BIENES_SERVICIOS_606).fillna("Sin Clasificar")
+        resumen_gastos = (
+            df_calc.groupby("Concepto_DGII", as_index=False)[["Total_Monto_Facturado", "ITBIS_Facturado"]]
+            .sum()
+            .rename(columns={"Total_Monto_Facturado": "Total_Gasto_Facturado", "ITBIS_Facturado": "Total_ITBIS"})
+        )
+        resumen_gastos.to_excel(writer, sheet_name="Resumen_Gastos_DGII", index=False)
+
+        # Hoja 3: Reporte de Incidencias y Fallos
+        if df_incidencias.empty:
+            pd.DataFrame([{"Estado": "SIN INCIDENCIAS - LISTO PARA ENVÍO DGII"}]).to_excel(writer, sheet_name="Reporte_Incidencias", index=False)
+        else:
+            df_incidencias.to_excel(writer, sheet_name="Reporte_Incidencias", index=False)
+
+    return output.getvalue()
+
+# ==============================================================================
+# PANTALLA DE LOGIN MASTER (SI NO ESTÁ AUTENTICADO)
+# ==============================================================================
 if not st.session_state.authenticated:
-    st.title("BASA - Generador de Datos Formulario 606 (DGII)")
+    st.title("BASA Enterprise - Sistema Multiempresa Formato 606 DGII")
     st.subheader("Acceso Restringido - Usuario Master")
 
     tab_login, tab_change, tab_recover = st.tabs([
@@ -82,7 +616,7 @@ if not st.session_state.authenticated:
                     st.error("Usuario o contraseña incorrectos.")
 
         if "master_auth" not in st.secrets:
-            st.info("Modo respaldo activo — Usuario: `master` | Clave: `BASA2026` | Código de recuperación: `BASA-RECUPERAR-606`. Configura `[master_auth]` en Streamlit Secrets para hacerlo permanente.")
+            st.info("Modo respaldo activo — Usuario: `master` | Clave: `BASA2026` | Código recuperación: `BASA-RECUPERAR-606`. Configura `[master_auth]` en Streamlit Secrets para hacerlo permanente.")
 
     with tab_change:
         with st.form("change_pass_form"):
@@ -95,21 +629,16 @@ if not st.session_state.authenticated:
             btn_change = st.form_submit_button("Guardar Cambios en Sesión")
 
             if btn_change:
-                if (
-                    curr_user.strip() != st.session_state.active_username
-                    or hash_text(curr_pass) != st.session_state.active_password_hash
-                ):
+                if curr_user.strip() != st.session_state.active_username or hash_text(curr_pass) != st.session_state.active_password_hash:
                     st.error("El usuario o la clave actual no son válidos.")
-                elif len(new_pass) < 4:
-                    st.warning("La nueva clave debe tener al menos 4 caracteres.")
-                elif new_pass != confirm_pass:
-                    st.error("La nueva clave y su confirmación no coinciden.")
+                elif len(new_pass) < 4 or new_pass != confirm_pass:
+                    st.error("Verifica que la nueva clave tenga al menos 4 caracteres y coincida.")
                 else:
                     st.session_state.active_username = new_user.strip() or st.session_state.active_username
                     st.session_state.active_password_hash = hash_text(new_pass)
                     if new_recovery.strip():
                         st.session_state.active_recovery_hash = hash_text(new_recovery)
-                    st.success("Clave actualizada para esta sesión. Para que el cambio sobreviva a reinicios del servidor, actualiza también [master_auth] en Settings > Secrets de Streamlit Cloud.")
+                    st.success("Clave actualizada en esta sesión. Actualiza también `[master_auth]` en Settings > Secrets para permanencia total.")
 
     with tab_recover:
         with st.form("recover_form"):
@@ -125,63 +654,396 @@ if not st.session_state.authenticated:
                     st.error("Verifica que la nueva clave tenga al menos 4 caracteres y coincida.")
                 else:
                     st.session_state.active_password_hash = hash_text(reset_pass)
-                    st.success("Clave restablecida para esta sesión. Ya puedes iniciar sesión en la primera pestaña (recuerda actualizarla en Settings > Secrets si deseas que sea permanente).")
+                    st.success("Clave restablecida. Inicia sesión en la primera pestaña.")
 
     st.stop()
 
-# --- PANEL LATERAL CON AUTOGUÍA Y CONTROL DE SESIÓN ---
+# ==============================================================================
+# BARRA LATERAL: MULTIEMPRESA + PERÍODO FISCAL + AUTOGUÍA
+# ==============================================================================
 with st.sidebar:
-    st.markdown(f"**Usuario activo:** `{st.session_state.active_username}`")
+    st.markdown(f"**Usuario Master:** `{st.session_state.active_username}`")
     if st.button("Cerrar Sesión", use_container_width=True):
         st.session_state.authenticated = False
         st.rerun()
 
     st.divider()
+    st.subheader("1. Selector Multiempresa")
+    df_empresas = get_empresas()
+    opciones_emp = {
+        f"{row['rnc']} - {row['razon_social']}": (row["rnc"], row["razon_social"])
+        for _, row in df_empresas.iterrows()
+    }
+    emp_seleccionada_label = st.selectbox("Empresa activa (Caso):", list(opciones_emp.keys()))
+    empresa_rnc_activa, empresa_nombre_activa = opciones_emp[emp_seleccionada_label]
+
+    periodo_activo = st.text_input("Período Fiscal (AAAAMM):", value=datetime.now().strftime("%Y%m"), max_chars=6)
+
+    with st.expander("Registrar / Editar Empresa", expanded=False):
+        with st.form("form_nueva_empresa"):
+            n_rnc = st.text_input("RNC de la Empresa (9 dígitos)")
+            n_razon = st.text_input("Razón Social")
+            n_act = st.text_input("Actividad Económica")
+            if st.form_submit_button("Guardar Empresa"):
+                if len(re.sub(r"\D", "", n_rnc)) in (9, 11) and n_razon.strip():
+                    add_empresa(n_rnc, n_razon, n_act)
+                    st.success("Empresa registrada.")
+                    st.rerun()
+                else:
+                    st.error("Ingresa un RNC válido (9 u 11 dígitos) y la Razón Social.")
+
+    st.divider()
     st.subheader("Autoguía del Sistema")
     st.markdown("""
-    **¿Para qué sirve esta herramienta?**  
-    Genera y estructura líneas de registros compatibles con el **Formato de Envío 606 (Compras de Bienes y Servicios)** de la DGII, creando archivos listos para validación y carga.
-
-    **Descripción de Funciones:**
-    - **Iniciar:** Arranca el motor de procesamiento (`generatorLine.js`), construye las líneas del formato 606 con los parámetros configurados y registra cada operación en pantalla.
-    - **Descargar log:** Exporta el historial completo de líneas generadas y eventos de ejecución a un archivo descargable para auditoría o carga.
-    - **Limpiar log:** Borra la consola de salida en pantalla para iniciar una nueva corrida limpia sin residuos anteriores.
-
-    **Flujo recomendado:**
-    1. Presiona **Iniciar** para generar las líneas.
-    2. Verifica el resultado completo en el visor central.
-    3. Haz clic en **Descargar log** para guardar tu respaldo.
-    4. Usa **Limpiar log** antes de procesar un nuevo lote.
+    **Flujo Operativo Completo:**
+    1. **Carga Multiformato:** Sube uno o varios archivos (**PDF, JPG, PNG, Excel, Word, CSV o TXT DGII**) en la pestaña *Carga y Validación*.
+    2. **Corrección en Línea:** Revisa el **Reporte de Incidencias** y edita, corrige o borra filas directamente en la tabla.
+    3. **Exportación Oficial:** Descarga el **TXT DGII 606** o la **Matriz Excel (.xlsx)** lista para llenado.
+    4. **Histórico y Trabajos Viejos:** Guarda el mes cerrado o importa `.txt` enviados anteriormente para consultarlos o reabrirlos.
+    5. **Ingresos, Egresos y Gastos DGII:** Registra ingresos del período y visualiza el estado financiero junto con el acumulado por categoría `01` a `11`.
+    6. **Motor Clásico JS:** Accede a los botones originales (**Iniciar**, **Descargar log**, **Limpiar log**) en la última pestaña.
     """)
 
-# --- INTERFAZ PRINCIPAL FULL SCREEN ---
-st.subheader("Panel de Generación - Formato 606 DGII")
+# ==============================================================================
+# CUERPO PRINCIPAL FULL SCREEN
+# ==============================================================================
+if "matriz_actual" not in st.session_state:
+    st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
 
-with st.expander("Ver Guía Rápida y Descripción de Controles", expanded=False):
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.markdown("**1. Iniciar**\n\nEjecuta la rutina de generación de líneas del Formato 606 y muestra el detalle en tiempo real.")
-    with col2:
-        st.markdown("**2. Descargar log**\n\nDescarga el archivo generado con las líneas y el registro de auditoría del proceso.")
-    with col3:
-        st.markdown("**3. Limpiar log**\n\nRestablece el área de visualización para comenzar una nueva generación desde cero.")
+st.title(f"BASA 606 Enterprise — {empresa_nombre_activa}")
+st.caption(f"RNC: {empresa_rnc_activa} | Período Activo: {periodo_activo}")
 
-html_path = os.path.join(BASE_DIR, "index.html")
-js_path = os.path.join(BASE_DIR, "generatorLine.js")
+tab1, tab2, tab3, tab4 = st.tabs([
+    "1. Importación Multiformato, Validación y Matriz 606",
+    "2. Histórico Mensual e Importar TXT Enviados",
+    "3. Estado de Ingresos y Egresos + Gastos DGII",
+    "4. Consola Clásica (Iniciar / Descargar log / Limpiar log)"
+])
 
-with open(html_path, "r", encoding="utf-8") as f:
-    html_content = f.read()
-
-if os.path.exists(js_path):
-    with open(js_path, "r", encoding="utf-8") as f:
-        js_content = f.read()
-    html_content = html_content.replace(
-        '<script src="generatorLine.js"></script>',
-        f"<script>{js_content}</script>"
-    ).replace(
-        "<script src='generatorLine.js'></script>",
-        f"<script>{js_content}</script>"
+# ------------------------------------------------------------------------------
+# PESTAÑA 1: IMPORTACIÓN MULTIFORMATO + VALIDACIÓN + EDICIÓN EN LÍNEA + EXCEL
+# ------------------------------------------------------------------------------
+with tab1:
+    st.subheader("Importación Multiarchivo y Multiformato")
+    archivos = st.file_uploader(
+        "Selecciona uno o múltiples archivos (PDF, JPG, PNG, Excel, Word, CSV, TXT):",
+        type=["pdf", "jpg", "jpeg", "png", "webp", "xlsx", "xls", "docx", "doc", "csv", "txt"],
+        accept_multiple_files=True
     )
 
-# Renderizado completo sin recortes
-components.html(html_content, height=900, scrolling=True)
+    col_imp1, col_imp2, col_imp3 = st.columns([2, 2, 2])
+    with col_imp1:
+        if st.button("Procesar e Importar Archivos Seleccionados", type="primary", use_container_width=True):
+            if archivos:
+                df_nuevo = process_uploaded_files(archivos)
+                if not df_nuevo.empty:
+                    st.session_state.matriz_actual = pd.concat(
+                        [st.session_state.matriz_actual, df_nuevo], ignore_index=True
+                    )
+                    st.success(f"Se importaron {len(df_nuevo)} registros desde {len(archivos)} archivo(s).")
+                else:
+                    st.warning("No se pudieron extraer registros estructurados de los archivos cargados.")
+            else:
+                st.warning("Selecciona primero uno o varios archivos.")
+
+    with col_imp2:
+        if st.button("Agregar Fila Manual Vacía", use_container_width=True):
+            st.session_state.matriz_actual = pd.concat(
+                [st.session_state.matriz_actual, pd.DataFrame([empty_row("Captura Manual")])],
+                ignore_index=True
+            )
+            st.rerun()
+
+    with col_imp3:
+        if st.button("Vaciar Mesa de Trabajo Actual", use_container_width=True):
+            st.session_state.matriz_actual = pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
+            st.rerun()
+
+    st.divider()
+
+    # Validación y Reporte de Incidencias en tiempo real
+    df_incidencias = validar_matriz_606(st.session_state.matriz_actual)
+
+    m1, m2, m3, m4 = st.columns(4)
+    total_regs = len(st.session_state.matriz_actual)
+    total_fact_actual = pd.to_numeric(st.session_state.matriz_actual["Total_Monto_Facturado"], errors="coerce").fillna(0).sum() if total_regs else 0.0
+    total_itbis_actual = pd.to_numeric(st.session_state.matriz_actual["ITBIS_Facturado"], errors="coerce").fillna(0).sum() if total_regs else 0.0
+    total_errores = len(df_incidencias)
+
+    m1.metric("Registros en Mesa", f"{total_regs}")
+    m2.metric("Total Facturado (RD$)", f"{total_fact_actual:,.2f}")
+    m3.metric("Total ITBIS (RD$)", f"{total_itbis_actual:,.2f}")
+    m4.metric("Incidencias / Fallos", f"{total_errores}")
+
+    if not df_incidencias.empty:
+        with st.expander(f"Reporte de Incidencias y Fallos Detectados ({total_errores}) — Corrige en la tabla inferior", expanded=True):
+            st.dataframe(df_incidencias, use_container_width=True, hide_index=True)
+    elif total_regs > 0:
+        st.success("Validación DGII superada: 0 incidencias detectadas en la matriz.")
+
+    st.subheader("Editor en Línea de Matriz 606 (Edita celdas, agrega o borra filas)")
+    df_editado = st.data_editor(
+        st.session_state.matriz_actual,
+        num_rows="dynamic",
+        use_container_width=True,
+        key="editor_matriz_606"
+    )
+    st.session_state.matriz_actual = df_editado
+
+    # Revalida tras edición en línea para exportación limpia
+    df_incidencias_post = validar_matriz_606(st.session_state.matriz_actual)
+
+    st.divider()
+    st.subheader("Guardar en Histórico y Exportar Formatos Oficiales")
+    col_exp1, col_exp2, col_exp3 = st.columns(3)
+
+    with col_exp1:
+        etiqueta_guardado = st.text_input("Nombre del lote / cierre mensual:", value=f"Cierre_606_{periodo_activo}")
+        if st.button("Guardar Operación en Histórico Mensual", use_container_width=True):
+            if not st.session_state.matriz_actual.empty:
+                save_historico_lote(
+                    empresa_rnc_activa,
+                    periodo_activo,
+                    "OPERACION_MENSUAL",
+                    etiqueta_guardado,
+                    st.session_state.matriz_actual
+                )
+                st.success("Operación guardada en el histórico de la empresa.")
+            else:
+                st.warning("La matriz está vacía.")
+
+    with col_exp2:
+        if not st.session_state.matriz_actual.empty:
+            excel_bytes = generar_excel_matriz_606(
+                empresa_rnc_activa,
+                empresa_nombre_activa,
+                periodo_activo,
+                st.session_state.matriz_actual,
+                df_incidencias_post
+            )
+            st.download_button(
+                label="Descargar Matriz Excel 606 + Incidencias (.xlsx)",
+                data=excel_bytes,
+                file_name=f"Matriz_DGII_606_{empresa_rnc_activa}_{periodo_activo}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+
+    with col_exp3:
+        if not st.session_state.matriz_actual.empty:
+            txt_dgii = generar_txt_dgii_606(empresa_rnc_activa, periodo_activo, st.session_state.matriz_actual)
+            st.download_button(
+                label="Descargar Archivo Oficial DGII (.txt)",
+                data=txt_dgii.encode("utf-8"),
+                file_name=f"DGII_F_606_{empresa_rnc_activa}_{periodo_activo}.txt",
+                mime="text/plain",
+                use_container_width=True
+            )
+
+# ------------------------------------------------------------------------------
+# PESTAÑA 2: HISTÓRICO MENSUAL, TRABAJOS VIEJOS E IMPORTAR TXT ENVIADO
+# ------------------------------------------------------------------------------
+with tab2:
+    st.subheader("Importar Archivo TXT 606 Enviado Anteriormente (Trabajos Viejos)")
+    col_old1, col_old2, col_old3 = st.columns([2, 2, 2])
+    with col_old1:
+        txt_viejo = st.file_uploader("Cargar archivo .TXT 606 enviado:", type=["txt"], key="upload_txt_viejo")
+    with col_old2:
+        periodo_viejo = st.text_input("Período del trabajo viejo (AAAAMM):", value="202610", max_chars=6)
+    with col_old3:
+        etiqueta_vieja = st.text_input("Descripción del trabajo viejo:", value="TXT Enviado DGII Histórico")
+
+    if st.button("Importar y Guardar TXT Enviado en Histórico"):
+        if txt_viejo is not None:
+            contenido_txt = txt_viejo.read().decode("utf-8", errors="ignore")
+            df_txt_old = pd.DataFrame(parse_text_to_606_rows(contenido_txt, txt_viejo.name), columns=COLUMNAS_MATRIZ_606)
+            if not df_txt_old.empty:
+                save_historico_lote(
+                    empresa_rnc_activa,
+                    periodo_viejo,
+                    "TXT_ENVIADO_HISTORICO",
+                    etiqueta_vieja,
+                    df_txt_old
+                )
+                st.success(f"Archivo histórico guardado con {len(df_txt_old)} registros.")
+            else:
+                st.error("El archivo TXT no contiene líneas válidas del Formato 606.")
+        else:
+            st.warning("Selecciona un archivo .txt primero.")
+
+    st.divider()
+    st.subheader(f"Histórico de Operaciones Guardadas — {empresa_nombre_activa}")
+    df_hist = get_historico_empresa(empresa_rnc_activa)
+
+    if df_hist.empty:
+        st.info("Esta empresa aún no tiene lotes guardados en su histórico.")
+    else:
+        st.dataframe(
+            df_hist[["id", "periodo", "tipo_registro", "etiqueta", "total_registros", "total_facturado", "total_itbis", "guardado_en"]],
+            use_container_width=True,
+            hide_index=True
+        )
+
+        lote_ids = df_hist["id"].tolist()
+        lote_sel_id = st.selectbox(
+            "Selecciona el ID del lote histórico para editar en línea, cargar a la mesa de trabajo o eliminar:",
+            lote_ids
+        )
+        fila_lote = df_hist[df_hist["id"] == lote_sel_id].iloc[0]
+        df_lote_data = pd.read_json(io.StringIO(fila_lote["datos_json"]), orient="records")
+
+        st.markdown(f"**Editando Lote #{lote_sel_id} — Período `{fila_lote['periodo']}` ({fila_lote['etiqueta']})**")
+        df_lote_editado = st.data_editor(df_lote_data, num_rows="dynamic", use_container_width=True, key=f"hist_editor_{lote_sel_id}")
+
+        col_h1, col_h2, col_h3, col_h4 = st.columns(4)
+        with col_h1:
+            if st.button("Guardar Cambios en este Histórico", use_container_width=True):
+                update_historico_lote(int(lote_sel_id), fila_lote["etiqueta"], df_lote_editado)
+                st.success("Histórico actualizado.")
+                st.rerun()
+        with col_h2:
+            if st.button("Cargar Lote a Mesa Principal", use_container_width=True):
+                st.session_state.matriz_actual = df_lote_editado
+                st.success("Lote cargado en la pestaña 1.")
+        with col_h3:
+            excel_hist = generar_excel_matriz_606(
+                empresa_rnc_activa,
+                empresa_nombre_activa,
+                fila_lote["periodo"],
+                df_lote_editado,
+                validar_matriz_606(df_lote_editado)
+            )
+            st.download_button(
+                "Exportar Lote a Excel (.xlsx)",
+                data=excel_hist,
+                file_name=f"Historico_606_{empresa_rnc_activa}_{fila_lote['periodo']}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+        with col_h4:
+            if st.button("Borrar este Lote Histórico", use_container_width=True):
+                delete_historico_lote(int(lote_sel_id))
+                st.warning("Lote eliminado del histórico.")
+                st.rerun()
+
+# ------------------------------------------------------------------------------
+# PESTAÑA 3: ESTADO DE INGRESOS Y EGRESOS + ACUMULADO DE GASTOS SEGÚN DGII
+# ------------------------------------------------------------------------------
+with tab3:
+    st.subheader("Registro de Ingresos y Egresos Complementarios")
+    with st.form("form_movimiento_financiero"):
+        c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+        with c_m1:
+            tipo_mov = st.selectbox("Tipo:", ["INGRESO", "EGRESO"])
+        with c_m2:
+            concepto_mov = st.text_input("Concepto / Cliente / Suplidor:")
+        with c_m3:
+            cat_dgii_mov = st.selectbox("Categoría Gasto DGII (si aplica):", list(TIPOS_BIENES_SERVICIOS_606.values()))
+        with c_m4:
+            monto_mov = st.number_input("Monto (RD$):", min_value=0.0, step=100.0)
+        itbis_mov = st.number_input("ITBIS Asociado (RD$):", min_value=0.0, step=10.0)
+
+        if st.form_submit_button("Registrar Movimiento"):
+            if concepto_mov.strip() and monto_mov > 0:
+                conn = sqlite3.connect(DB_PATH)
+                cur = conn.cursor()
+                cur.execute("""
+                    INSERT INTO ingresos_egresos (empresa_rnc, periodo, tipo_movimiento, concepto, categoria_dgii, monto, itbis, fecha)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (empresa_rnc_activa, periodo_activo, tipo_mov, concepto_mov.strip(), cat_dgii_mov, float(monto_mov), float(itbis_mov), datetime.now().strftime("%Y-%m-%d")))
+                conn.commit()
+                conn.close()
+                st.success("Movimiento registrado.")
+                st.rerun()
+
+    # Consolidación de Histórico 606 + Mesa Actual + Ingresos/Egresos
+    conn = sqlite3.connect(DB_PATH)
+    df_movs = pd.read_sql_query(
+        "SELECT id, periodo, tipo_movimiento, concepto, categoria_dgii, monto, itbis, fecha FROM ingresos_egresos WHERE empresa_rnc = ?",
+        conn,
+        params=(empresa_rnc_activa,)
+    )
+    conn.close()
+
+    # Acumular todos los gastos del histórico 606 de la empresa
+    df_hist_all = get_historico_empresa(empresa_rnc_activa)
+    frames_606 = []
+    for _, hrow in df_hist_all.iterrows():
+        frames_606.append(pd.read_json(io.StringIO(hrow["datos_json"]), orient="records"))
+    if not st.session_state.matriz_actual.empty:
+        frames_606.append(st.session_state.matriz_actual)
+
+    df_consolidado_606 = pd.concat(frames_606, ignore_index=True) if frames_606 else pd.DataFrame(columns=COLUMNAS_MATRIZ_606)
+
+    total_ingresos = df_movs[df_movs["tipo_movimiento"] == "INGRESO"]["monto"].sum() if not df_movs.empty else 0.0
+    egresos_manuales = df_movs[df_movs["tipo_movimiento"] == "EGRESO"]["monto"].sum() if not df_movs.empty else 0.0
+    egresos_606 = pd.to_numeric(df_consolidado_606["Total_Monto_Facturado"], errors="coerce").fillna(0.0).sum() if not df_consolidado_606.empty else 0.0
+    total_egresos = egresos_manuales + egresos_606
+    resultado_neto = total_ingresos - total_egresos
+
+    st.divider()
+    st.subheader(f"Estado Consolidado de Ingresos y Egresos — {empresa_nombre_activa}")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Ingresos (RD$)", f"{total_ingresos:,.2f}")
+    k2.metric("Egresos Formato 606 (RD$)", f"{egresos_606:,.2f}")
+    k3.metric("Total Egresos (RD$)", f"{total_egresos:,.2f}")
+    k4.metric("Resultado Neto (RD$)", f"{resultado_neto:,.2f}")
+
+    st.subheader("Acumulado de Gastos Clasificados según Categorías DGII (01 - 11)")
+    if not df_consolidado_606.empty:
+        df_consolidado_606["Total_Monto_Facturado"] = pd.to_numeric(df_consolidado_606["Total_Monto_Facturado"], errors="coerce").fillna(0.0)
+        df_consolidado_606["ITBIS_Facturado"] = pd.to_numeric(df_consolidado_606["ITBIS_Facturado"], errors="coerce").fillna(0.0)
+        df_consolidado_606["Categoria_DGII"] = df_consolidado_606["Tipo_Bienes_Servicios"].astype(str).map(TIPOS_BIENES_SERVICIOS_606).fillna("02 - Gastos por Trabajos, Suministros y Servicios")
+
+        df_acum_dgii = (
+            df_consolidado_606.groupby("Categoria_DGII", as_index=False)[["Total_Monto_Facturado", "ITBIS_Facturado"]]
+            .sum()
+            .rename(columns={"Total_Monto_Facturado": "Monto_Acumulado_RD", "ITBIS_Facturado": "ITBIS_Acumulado_RD"})
+        )
+        st.dataframe(df_acum_dgii, use_container_width=True, hide_index=True)
+
+        # Descarga del Estado de Ingresos y Egresos en Excel
+        out_estado = io.BytesIO()
+        with pd.ExcelWriter(out_estado, engine="openpyxl") as writer:
+            pd.DataFrame([
+                {"Rubro": "Total Ingresos", "Monto_RD": total_ingresos},
+                {"Rubro": "Egresos Compras/Gastos 606", "Monto_RD": egresos_606},
+                {"Rubro": "Otros Egresos Registrados", "Monto_RD": egresos_manuales},
+                {"Rubro": "Total Egresos", "Monto_RD": total_egresos},
+                {"Rubro": "Resultado Neto", "Monto_RD": resultado_neto},
+            ]).to_excel(writer, sheet_name="Estado_Ingresos_Egresos", index=False)
+            df_acum_dgii.to_excel(writer, sheet_name="Gastos_Acumulados_DGII", index=False)
+            if not df_movs.empty:
+                df_movs.to_excel(writer, sheet_name="Detalle_Movimientos", index=False)
+
+        st.download_button(
+            "Descargar Estado de Ingresos y Egresos + Gastos DGII (.xlsx)",
+            data=out_estado.getvalue(),
+            file_name=f"Estado_Ingresos_Egresos_{empresa_rnc_activa}_{periodo_activo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    else:
+        st.info("No hay gastos registrados aún para acumular por categoría DGII.")
+
+# ------------------------------------------------------------------------------
+# PESTAÑA 4: CONSOLA ORIGINAL HTML/JS (INICIAR / DESCARGAR LOG / LIMPIAR LOG)
+# ------------------------------------------------------------------------------
+with tab4:
+    st.subheader("Generador Clásico en Tiempo Real (index.html + generatorLine.js)")
+    html_path = os.path.join(BASE_DIR, "index.html")
+    js_path = os.path.join(BASE_DIR, "generatorLine.js")
+
+    if os.path.exists(html_path):
+        with open(html_path, "r", encoding="utf-8") as f:
+            html_content = f.read()
+        if os.path.exists(js_path):
+            with open(js_path, "r", encoding="utf-8") as f:
+                js_content = f.read()
+            html_content = html_content.replace(
+                '<script src="generatorLine.js"></script>',
+                f"<script>{js_content}</script>"
+            ).replace(
+                "<script src='generatorLine.js'></script>",
+                f"<script>{js_content}</script>"
+            )
+        components.html(html_content, height=700, scrolling=True)
