@@ -1,79 +1,16 @@
 # ==============================================================================
-# BASA COMPLEMENTOS UNIVERSAL - REQUIREMENTS.TXT MAESTRO (ALL-IN-ONE)
-# Compatible con: Streamlit Cloud, Render, GitHub Actions, Windows, Linux, Móvil
+# BASA 606 ENTERPRISE AI - REQUIREMENTS.TXT OPTIMIZADO PARA STREAMLIT CLOUD
 # ==============================================================================
-
-# --- 1. INTERFAZ WEB, APIS Y SERVIDORES ---
-streamlit>=1.40.0
-fastapi>=0.115.0
-uvicorn[standard]>=0.30.0
-python-multipart>=0.0.9
-pydantic>=2.9.0
-requests>=2.32.0
-httpx>=0.27.0
-python-dotenv>=1.0.1
-
-# --- 2. CONTABILIDAD, IMPUESTOS, FINANZAS Y CÁLCULO NUMÉRICO ---
-pandas>=2.2.0
-numpy>=2.0.0,<2.1.0
-openpyxl>=3.1.5
+streamlit>=1.36.0
+pandas>=2.0.0
+numpy>=1.26.0
+openpyxl>=3.1.2
 xlsxwriter>=3.2.0
-scipy>=1.13.0
-polars>=1.7.0; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-statsmodels>=0.14.2; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-scikit-learn>=1.5.0; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-
-# --- 3. AUDITORÍA FORENSE, SEGURIDAD, FIRMA ELECTRÓNICA Y XML ---
-cryptography>=43.0.0
-lxml>=5.3.0
-signxml>=4.0.0
-exifread>=3.0.0
-pypdf>=5.0.0
-pdfplumber>=0.11.4
-filetype>=1.2.0
-pymupdf>=1.24.10; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-python-magic-bin>=0.4.14; sys_platform == 'win32'
-python-magic>=0.4.27; sys_platform != 'win32' and platform_machine != 'aarch64'
-
-# --- 4. GENERACIÓN Y MANIPULACIÓN DE DOCUMENTOS (PDF, WORD, HTML, MARKDOWN) ---
+pypdf>=4.2.0
+pdfplumber>=0.11.0
 python-docx>=1.1.2
-reportlab>=4.2.2
-beautifulsoup4>=4.12.3
-markdown>=3.7
-xhtml2pdf>=0.2.16
-
-# --- 5. IMÁGENES (JPG/PNG/TIFF/WEBP) Y OCR UNIVERSAL ---
-Pillow>=10.4.0
-pytesseract>=0.3.13
-rapidocr-onnxruntime>=1.3.24; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-opencv-python-headless>=4.10.0.84; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-scikit-image>=0.24.0; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-
-# --- 6. AUDIO, MÚSICA, MIDI Y METADATOS ACÚSTICOS ---
-mutagen>=1.47.0
-mido>=1.3.2
-pretty_midi>=0.2.10
-pydub>=0.25.1
-soundfile>=0.12.1; platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'arm64'
-librosa>=0.10.2; platform_machine == 'x86_64' or platform_machine == 'AMD64'
-
-# --- 7. VIDEO Y PROCESAMIENTO MULTIMEDIA ---
-moviepy>=1.0.3
-imageio>=2.35.1
-imageio-ffmpeg>=0.5.1
-
-# --- 8. TEXTO, NLP, BÚSQUEDA DIFUSA Y CODIFICACIÓN ---
-rapidfuzz>=3.9.7
+reportlab>=4.2.0
+Pillow>=10.3.0
+rapidocr-onnxruntime>=1.3.20
+rapidfuzz>=3.9.0
 chardet>=5.2.0
-nltk>=3.9.1
-
-# --- 9. PERSISTENCIA, BASES DE DATOS SQL Y ORM ---
-SQLAlchemy>=2.0.35
-pg8000>=1.31.2
-pymysql>=1.1.1
-psycopg2-binary>=2.9.9; platform_machine == 'x86_64' or platform_machine == 'AMD64'
-pyodbc>=5.1.0; sys_platform == 'win32'
-
-# --- 10. VISUALIZACIÓN DE DATOS Y DASHBOARDS ---
-plotly>=5.24.0
-matplotlib>=3.9.2
